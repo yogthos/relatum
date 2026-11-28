@@ -45,21 +45,21 @@ matching rows:
 ;; => #{{:name "Ada"} {:name "Grace"}}
 ```
 
-Rows come back in no particular order — a relation is a set. Expressions
-compose (`[:and ...]`, `[:or ...]`, `[:not ...]`) and comparisons chain like
-their Clojure counterparts, with the column first: `[<= :balance 100]` asks
-`balance <= 100`. Two constants chain, they don't make a range —
-`[<= :balance 100 500]` means `balance <= 100 <= 500`. To keep rows inside an
-interval, spell it `[:and [>= :balance 100] [<= :balance 500]]`.
+Rows come back in no particular order because a relation is a set.
+Expressions compose (`[:and ...]`, `[:or ...]`, `[:not ...]`) and comparisons
+chain like their Clojure counterparts, with the column first: `[<= :balance
+100]` asks `balance <= 100`. Two constants chain, so `[<= :balance 100 500]`
+means `balance <= 100 <= 500`. To keep rows inside an interval, spell it
+`[:and [>= :balance 100] [<= :balance 500]]`.
 
 ```clojure
-;; [:agg [group-cols] bindings] — group by nothing for a whole-table total
+;; [:agg [group-cols] bindings] groups rows; group by nothing for a whole-table total
 (rc/q db [[:from :person] [:agg [] [:n count]]])
 ;; => ({:n 3})
 ```
 
 Joins, the remaining aggregates (`rel/sum`, `rel/avg`, ...), sorting, and
-sub-selects are the same query language with `relatum.engine` aliased —
+sub-selects are the same query language with `relatum.engine` aliased.
 [docs/queries.md](docs/queries.md) covers them.
 
 ## Nested access
@@ -74,9 +74,9 @@ transaction:
 ;; => {:id 1, :name "Ada", :balance 100.0}
 ```
 
-Composites are declared (`(s/create-index :order [:cust-id :status])` →
-`:order/by-cust-id+status`), and every hop of a read is a map lookup — never
-a table scan, never a plan to consult. A read is strict: an index the db
+Composites are declared (`(s/create-index :order [:cust-id :status])` gives
+you `:order/by-cust-id+status`), and every hop of a read is a map lookup, so
+there is no table scan and no plan to consult. A read is strict: an index the db
 does not keep throws rather than silently rebuilding it, so declare indexes
 before `create-db` or install them with `rc/ensure-index`. Details in
 [docs/queries.md](docs/queries.md).
@@ -85,9 +85,9 @@ before `create-db` or install them with `rc/ensure-index`. Details in
 
 Any table (or query result) whose rows carry two related columns becomes a
 graph: pass the table name or a full query to `graph-of`, or edge maps
-directly to `graph`. Non-integer node values — keywords, uuids, strings — are
+directly to `graph`. Non-integer node values (keywords, uuids, strings) are
 dictionary-encoded to dense ids in first-seen order, and everything comes back
-decoded. Integers pass through as ids, so they must be nonnegative: an edge
+decoded. Integers pass through as ids, so they must be nonnegative. An edge
 missing an endpoint, or carrying a negative integer endpoint, throws ex-info
 with `:relatum/error` `:missing-endpoint` or `:negative-node`.
 
@@ -142,9 +142,9 @@ graph weighted; edges without one default to weight 1.0.
 ;; => ({:node :a, :component :a} {:node :b, :component :a} {:node :c, :component :a})
 ```
 
-Layout is CSR (compressed sparse row) — forward and reverse adjacency in
-flat long arrays, so a build is O(V+E)
-and every algorithm is a tight loop over primitive arrays. See
+Layout is CSR (compressed sparse row): forward and reverse adjacency in
+flat long arrays, so a build is O(V+E) and every algorithm is a tight loop
+over primitive arrays. See
 [docs/graphs.md](docs/graphs.md).
 
 ## Performance
@@ -156,8 +156,8 @@ support:
 - Materialize the queries you run repeatedly. `rel/mat` installs a query's
   dataflow into the database; after that a read doesn't re-plan, and every
   write updates the result incrementally. You pay a little on each write and
-  save the whole computation on each read — a materialized aggregate answers
-  hundreds of times faster than reducing over the rows on every call, a
+  save the whole computation on each read. A materialized aggregate answers
+  hundreds of times faster than reducing over the rows on every call, and a
   materialized join several times faster than rebuilding it with `map`.
 
   ```clojure
@@ -168,7 +168,7 @@ support:
   (rc/q db [[:from :person] [:agg [] [:total [rel/sum :balance]]]])
   ;; => ({:total 600.0})
 
-  ;; the total follows the write — no re-plan, no re-computation of old rows
+  ;; the total follows the write: no re-plan, no re-computation of old rows
   (rc/q (rc/insert db :person {:id 4 :name "Alan" :balance 25.0})
         [[:from :person] [:agg [] [:total [rel/sum :balance]]]])
   ;; => ({:total 625.0})
@@ -181,17 +181,17 @@ support:
   index (foreign keys, keys and unique columns all have one) without
   planning anything.
 - Give point lookups an index. Through a materialized `[:unique ...]`, a
-  lookup by id is about twice as fast as a linear scan of the table — but a
+  lookup by id is about twice as fast as a linear scan of the table. A
   plain map lookup is still far cheaper, so when you need that last mile,
   keep a plain map next to the database.
 - `rc/insert` validates the row against the schema, roughly six times the
   cost of a bare engine insert. For bulk loads, `rc/insert-many` and
   `rc/insert-tables` (a map of table to rows) validate every row but write
   them in one transaction, within a small factor of a bare
-  `rel/transact` with the same map — `bench/bulk.clj` measures both.
+  `rel/transact` with the same map. `bench/bulk.clj` measures both.
 
-None of this needed engine tuning; the costs sit where you'd expect them —
-planning on cold reads, index maintenance on writes.
+The costs sit where you would expect them: planning on cold reads, index
+maintenance on writes. None of this needed engine tuning.
 
 ## Updating and deleting
 
@@ -203,8 +203,9 @@ planning on cold reads, index maintenance on writes.
 ```
 
 `rc/update` takes a function of the old row (and any extra arguments for it)
-and validates what it returns against the schema. The database is a value: every write returns a new one,
-and a rejected write throws, leaving the old database untouched.
+and validates what it returns against the schema. The database is a value:
+every write returns a new one, and a rejected write throws, leaving the old
+database untouched.
 
 ## Computed columns
 
@@ -273,26 +274,26 @@ their own results, and the original keeps answering with what it had.
 
 The only process-global state is the table registry. `s/create-table`
 registers declarations in a process-wide atom, because a foreign key names a
-table and something has to bind that name. That is metadata, not data — rows
+table and something has to bind that name. That is metadata, not data. Rows
 and query results only ever travel through the database value. `rc/create-db`
-reads the registry once when it installs constraints; registering another
+reads the registry once when it installs constraints. Registering another
 table later changes an existing database not at all until you extend it with
 `rc/table-constraints`.
 
-Full API documentation, with verified examples, lives in [docs/](docs/) —
+Full API documentation, with verified examples, lives in [docs/](docs/):
 tables, types, queries, writing data, constraints, and the architecture. Every
 example there is checked by `jolt docs/verify.clj`.
 
 ## Running things
 
-- `jolt -M:test` — the fast suite. `jolt -M:test --all` adds the 10k-trial
+- `jolt -M:test` runs the fast suite. `jolt -M:test --all` adds the 10k-trial
   property tests, which take a long time.
-- `jolt -M:specs` — the writ spec over `relatum.type`, exiting non-zero if
+- `jolt -M:specs` runs the writ spec over `relatum.type`, exiting non-zero if
   writ's report is not `:ok`.
-- `jolt bench/bench.clj` — the engine against plain data structures at 10k
+- `jolt bench/bench.clj` runs the engine against plain data structures at 10k
   rows, printing per-op timings and the ratios.
 
-Note on `:specs`: it is a spec gate, not a proof gate. writ currently proves
+`:specs` is a spec gate, not a proof gate. writ currently proves
 one law symbolically; the rest are property-checked against generated inputs,
 and the runner prints the split along with a reminder that a tested law holds
 for the inputs tried, not for all inputs.
