@@ -11,6 +11,10 @@ a plain immutable map.
   plan inspection (`explain`), nested access
 - [Writing data](writing-data.md) — inserts, updates, deletes, transactions
 - [CSV](csv.md) — loading tables from CSV text and exporting them
+- [Graphs](graphs.md) — native CSR graph traversals, PageRank, communities,
+  centrality, MST, and triangle counting
+- [Columnar analytics](columnar.md) — opt-in columnar mirror with zone maps,
+  morsel filters, dense group-by, Top-K, hash joins, and HyperLogLog
 - [Constraints](constraints.md) — what a declaration enforces, foreign keys,
   cascade deletes, error shapes
 - [Architecture](architecture.md) — how the namespaces fit together, what came

@@ -15,6 +15,36 @@
     1 (e/row-fn (first exprs))
     (apply every-pred (map e/row-fn exprs))))
 
+(defn- where-pred-raw [exprs]
+  (case (count exprs)
+    0 (constantly true)
+    1 (e/row-fn-raw (first exprs))
+    2 (let [a (e/row-fn-raw (nth exprs 0))
+            b (e/row-fn-raw (nth exprs 1))]
+        (fn [row] (and (a row) (b row))))
+    3 (let [a (e/row-fn-raw (nth exprs 0))
+            b (e/row-fn-raw (nth exprs 1))
+            c (e/row-fn-raw (nth exprs 2))]
+        (fn [row] (and (a row) (b row) (c row))))
+    (apply every-pred (map e/row-fn-raw exprs))))
+
+(defn- filter-rows-fast
+  "Filter `rows` using raw (no per-row try/catch) predicates inside a single
+   outer try/catch. If any row throws, re-evaluates with `where-pred` so the
+   exact relic expression error message and ex-data are raised."
+  [exprs rows]
+  (if (empty? exprs)
+    rows
+    (let [raw-pred (where-pred-raw exprs)]
+      (try
+        (let [out (transient [])]
+          (reduce (fn [acc row] (if (raw-pred row) (conj! acc row) acc)) out rows)
+          (persistent! out))
+        (catch Throwable e
+          (let [safe-pred (where-pred exprs)]
+            (run! safe-pred rows))
+          (throw e))))))
+
 (defn without-fn [cols]
   #(apply dissoc % cols))
 
@@ -44,6 +74,16 @@
 
     :else (throw (ex-info "Not a valid binding form, expected a vector [binding expr]" {}))))
 
+(defn- extend-form-fn-raw [form]
+  (cond
+    (vector? form)
+    (let [[binding expr] form
+          expr-fn (e/row-fn-raw expr)
+          bind (bind-fn binding)]
+      (fn bind-extend-raw [row] (bind row (expr-fn row))))
+
+    :else (throw (ex-info "Not a valid binding form, expected a vector [binding expr]" {}))))
+
 (defn extend-form-cols [form]
   (let [[binding] form]
     (if (keyword? binding)
@@ -57,6 +97,25 @@
     0 identity
     1 (extend-form-fn (first extensions))
     (apply comp (rseq (mapv extend-form-fn extensions)))))
+
+(defn- extend-fn-raw [extensions]
+  (case (count extensions)
+    0 identity
+    1 (extend-form-fn-raw (first extensions))
+    (apply comp (rseq (mapv extend-form-fn-raw extensions)))))
+
+(defn- map-set-fast
+  "Apply `raw-f` across `rows` into a deduplicated set with one outer try/catch,
+   re-running `(safe-f-fn)` on exception to preserve relic error messages."
+  [raw-f safe-f-fn rows]
+  (try
+    (let [out (transient #{})]
+      (reduce (fn [acc row] (conj! acc (raw-f row))) out rows)
+      (persistent! out))
+    (catch Throwable e
+      (let [safe-f (safe-f-fn)]
+        (run! safe-f rows))
+      (throw e))))
 
 (defn- expand-form-fn [form]
   (let [[binding expr] form
@@ -341,6 +400,25 @@
     {:deps [left]
      :flow (flow left (fn [db inserted deleted forward]
                         (forward db (eduction xf inserted) (eduction xf deleted))))}))
+
+(defn- where-fast
+  "Like `where`, but evaluates `raw-pred` (without per-row try/catch) over each
+   batch inside one outer try/catch, falling back to `safe-pred` on throw to
+   report the exact relic expression error."
+  [graph self left raw-pred safe-pred]
+  (let [run-batch (fn [coll]
+                    (if (delta-empty? coll)
+                      nil
+                      (try
+                        (let [out (transient [])]
+                          (reduce (fn [acc row] (if (raw-pred row) (conj! acc row) acc)) out coll)
+                          (persistent! out))
+                        (catch Throwable e
+                          (run! safe-pred coll)
+                          (throw e)))))]
+    {:deps [left]
+     :flow (flow left (fn [db inserted deleted forward]
+                        (forward db (run-batch inserted) (run-batch deleted))))}))
 
 (defrecord Joined [left right])
 
@@ -829,21 +907,232 @@
 
 (defn- join-merge [{:keys [left, right]}] (conj left right))
 
+(defn- cold-join-run
+  "Execute a one-shot inner or left join directly in memory without building
+   dual persistent dataflow indexes or JoinColl/Joined wrapper records.
+   For inner joins, builds a single flat hash map on the smaller input side;
+   for left joins, builds on the right side so left rows stream directly.
+   Preserves relic's exact nil-key non-matching and set deduplication semantics."
+  [left-rows right-rows lfns rfns left-join?]
+  (let [lvec (cond (nil? left-rows) [] (counted? left-rows) left-rows :else (vec left-rows))
+        rvec (cond (nil? right-rows) [] (counted? right-rows) right-rows :else (vec right-rows))
+        nl (count lvec)
+        nr (count rvec)
+        nkeys (count lfns)]
+    (cond
+      (zero? nl) #{}
+
+      (zero? nr)
+      (if left-join?
+        (if (set? lvec) lvec (set lvec))
+        #{})
+
+      ;; Empty join clause {}: Cartesian product
+      (zero? nkeys)
+      (let [out (transient #{})]
+        (reduce (fn [out l]
+                  (reduce (fn [out r] (conj! out (conj l r))) out rvec))
+                out lvec)
+        (persistent! out))
+
+      ;; Single-key join (most common case: no key vector allocation)
+      (= 1 nkeys)
+      (let [lf (first lfns)
+            rf (first rfns)
+            build-left? (and (not left-join?) (< nl nr))]
+        (if build-left?
+          ;; Build hash table on smaller left side, probe with right side
+          (let [ht (persistent!
+                     (reduce (fn [m row]
+                               (let [k (lf row)]
+                                 (if (nil? k)
+                                   m
+                                   (let [cur (get m k)]
+                                     (assoc! m k (if cur (conj cur row) [row]))))))
+                             (transient {}) lvec))
+                out (transient #{})]
+            (if (empty? ht)
+              #{}
+              (do
+                (reduce (fn [out r]
+                          (let [k (rf r)]
+                            (if (nil? k)
+                              out
+                              (if-some [ls (get ht k)]
+                                (if (= 1 (count ls))
+                                  (conj! out (conj (nth ls 0) r))
+                                  (reduce (fn [out l] (conj! out (conj l r))) out ls))
+                                out))))
+                        out rvec)
+                (persistent! out))))
+          ;; Build hash table on right side, probe with left side
+          (let [ht (persistent!
+                     (reduce (fn [m row]
+                               (let [k (rf row)]
+                                 (if (nil? k)
+                                   m
+                                   (let [cur (get m k)]
+                                     (assoc! m k (if cur (conj cur row) [row]))))))
+                             (transient {}) rvec))
+                out (transient #{})]
+            (if (and (empty? ht) (not left-join?))
+              #{}
+              (do
+                (reduce (fn [out l]
+                          (let [k (lf l)]
+                            (if (nil? k)
+                              (if left-join? (conj! out l) out)
+                              (if-some [rs (get ht k)]
+                                (if (= 1 (count rs))
+                                  (conj! out (conj l (nth rs 0)))
+                                  (reduce (fn [out r] (conj! out (conj l r))) out rs))
+                                (if left-join? (conj! out l) out)))))
+                        out lvec)
+                (persistent! out))))))
+
+      ;; Multi-key join
+      :else
+      (let [tuple-fn (fn [fns]
+                       (fn [row]
+                         (loop [i 0 acc (transient [])]
+                           (if (< i nkeys)
+                             (let [v ((nth fns i) row)]
+                               (if (nil? v)
+                                 nil
+                                 (recur (unchecked-inc i) (conj! acc v))))
+                             (persistent! acc)))))
+            lk (tuple-fn lfns)
+            rk (tuple-fn rfns)
+            build-left? (and (not left-join?) (< nl nr))]
+        (if build-left?
+          (let [ht (persistent!
+                     (reduce (fn [m row]
+                               (if-some [k (lk row)]
+                                 (let [cur (get m k)]
+                                   (assoc! m k (if cur (conj cur row) [row])))
+                                 m))
+                             (transient {}) lvec))
+                out (transient #{})]
+            (if (empty? ht)
+              #{}
+              (do
+                (reduce (fn [out r]
+                          (if-some [k (rk r)]
+                            (if-some [ls (get ht k)]
+                              (reduce (fn [out l] (conj! out (conj l r))) out ls)
+                              out)
+                            out))
+                        out rvec)
+                (persistent! out))))
+          (let [ht (persistent!
+                     (reduce (fn [m row]
+                               (if-some [k (rk row)]
+                                 (let [cur (get m k)]
+                                   (assoc! m k (if cur (conj cur row) [row])))
+                                 m))
+                             (transient {}) rvec))
+                out (transient #{})]
+            (if (and (empty? ht) (not left-join?))
+              #{}
+              (do
+                (reduce (fn [out l]
+                          (if-some [k (lk l)]
+                            (if-some [rs (get ht k)]
+                              (reduce (fn [out r] (conj! out (conj l r))) out rs)
+                              (if left-join? (conj! out l) out))
+                            (if left-join? (conj! out l) out)))
+                        out lvec)
+                (persistent! out)))))))))
+
+(defn- merge-cold-rows [prev inserted deleted]
+  (let [ins (u/realise-coll inserted)
+        dels (u/realise-coll deleted)]
+    (if (and (nil? prev) (empty? dels))
+      (or ins #{})
+      (let [s (transient (cond (nil? prev) #{} (set? prev) prev :else (set prev)))
+            s (if (seq dels) (reduce disj! s dels) s)
+            s (if (seq ins) (reduce conj! s ins) s)]
+        (persistent! s)))))
+
+(defn- cold-join
+  "One-shot join node used when *no-mat* is true. Accumulates left and right
+   inputs without constructing dual persistent hash indexes, then executes
+   cold-join-run building a single flat hash map on the smaller side."
+  [graph self left right lfns rfns left-join?]
+  (let [[mget mset] (mem self)
+        same-side? (= (id left) (id right))]
+    (if same-side?
+      {:deps [left]
+       :flow (flow left
+                   (fn [db inserted deleted forward]
+                     (let [st (mget db)
+                           rows (merge-cold-rows (:rows st) inserted deleted)
+                           out (cold-join-run rows rows lfns rfns left-join?)
+                           prev-out (:out st)
+                           db (mset db {:rows rows :out out})]
+                       (if prev-out
+                         (forward db out prev-out)
+                         (if (seq out) (forward db out nil) db)))))}
+      {:deps [right left]
+       :flow (flow
+               right (fn [db inserted deleted forward]
+                       (let [st (mget db)
+                             rrows (merge-cold-rows (:right st) inserted deleted)
+                             lrows (:left st)]
+                         (if (some? lrows)
+                           (let [out (cold-join-run lrows rrows lfns rfns left-join?)
+                                 prev-out (:out st)
+                                 db (mset db {:left lrows :right rrows :out out})]
+                             (if prev-out
+                               (forward db out prev-out)
+                               (if (seq out) (forward db out nil) db)))
+                           (mset db (assoc (or st {}) :right rrows)))))
+               left (fn [db inserted deleted forward]
+                      (let [st (mget db)
+                            lrows (merge-cold-rows (:left st) inserted deleted)
+                            rrows (:right st)]
+                        (if (or (some? rrows) left-join?)
+                          (let [out (cold-join-run lrows rrows lfns rfns left-join?)
+                                prev-out (:out st)
+                                db (mset db {:left lrows :right rrows :out out})]
+                            (if prev-out
+                              (forward db out prev-out)
+                              (if (seq out) (forward db out nil) db)))
+                          (mset db (assoc (or st {}) :left lrows))))))})))
+
 (defn- add-join [left right clause graph]
   (add-implicit-joins
     (fn []
-      (let [[left seekl] (find-join-index graph left (keys clause) (vals clause))
-            [right seekr] (find-join-index graph right (vals clause) (keys clause))]
-        (conj left [join seekl right seekr] [transform join-merge])))))
+      (if (and *no-mat* (map? clause))
+        (let [lfns (mapv e/row-fn (keys clause))
+              rfns (mapv e/row-fn (vals clause))]
+          (if (and (empty? e/*env-deps*) (empty? e/*implicit-joins*))
+            (conj left [cold-join right lfns rfns false])
+            (let [[left seekl] (find-join-index graph left (keys clause) (vals clause))
+                  [right seekr] (find-join-index graph right (vals clause) (keys clause))]
+              (conj left [join seekl right seekr] [transform join-merge]))))
+        (let [[left seekl] (find-join-index graph left (keys clause) (vals clause))
+              [right seekr] (find-join-index graph right (vals clause) (keys clause))]
+          (conj left [join seekl right seekr] [transform join-merge]))))))
 
 (defn- add-left-join [left right clause graph]
   (add-implicit-joins
     (fn []
-      (let [[left seekl] (find-join-index graph left (keys clause) (vals clause))
-            [right seekr] (find-join-index graph right (vals clause) (keys clause))]
-        (conj left
-              [left-join seekl right seekr]
-              [transform join-merge])))))
+      (if (and *no-mat* (map? clause))
+        (let [lfns (mapv e/row-fn (keys clause))
+              rfns (mapv e/row-fn (vals clause))]
+          (if (and (empty? e/*env-deps*) (empty? e/*implicit-joins*))
+            (conj left [cold-join right lfns rfns true])
+            (let [[left seekl] (find-join-index graph left (keys clause) (vals clause))
+                  [right seekr] (find-join-index graph right (vals clause) (keys clause))]
+              (conj left
+                    [left-join seekl right seekr]
+                    [transform join-merge]))))
+        (let [[left seekl] (find-join-index graph left (keys clause) (vals clause))
+              [right seekr] (find-join-index graph right (vals clause) (keys clause))]
+          (conj left
+                [left-join seekl right seekr]
+                [transform join-merge]))))))
 
 (defn- project-fn [kvec]
   (case (count kvec)
@@ -1622,11 +1911,785 @@
                  db
                  (forward db added removed)))))))}))
 
+(defn- has-implicit-op?
+  "True when an expression tree contains rel/sel, rel/sel1, or rel/env."
+  [x]
+  (cond
+    (or (identical? x e/sub-select)
+        (identical? x e/sub-select-first)
+        (identical? x e/env)) true
+    (vector? x) (boolean (some has-implicit-op? x))
+    :else false))
+
+(defn- make-sort-key-and-cmp [sorts]
+  (let [sorts (vec sorts)
+        cnt (count sorts)]
+    (cond
+      (zero? cnt) [(constantly nil) (fn [_ _] 0)]
+      (= 1 cnt)
+      (let [[expr dir] (nth sorts 0)
+            kf (e/row-fn expr)]
+        [kf (if (= :desc dir)
+              (fn [a b] (compare b a))
+              compare)])
+      :else
+      (let [kfs (mapv (comp e/row-fn first) sorts)
+            descs (mapv #(= :desc (second %)) sorts)
+            kfn (apply juxt kfs)]
+        [kfn (fn [a b]
+               (loop [i 0]
+                 (if (< i cnt)
+                   (let [ka (nth a i)
+                         kb (nth b i)
+                         c (if (nth descs i) (compare kb ka) (compare ka kb))]
+                     (if (zero? c)
+                       (recur (unchecked-inc i))
+                       c))
+                   0)))]))))
+
+(defn- bounded-top-k
+  "Select the top `n` distinct rows according to `sorts` in O(N log K) using a
+   bounded binary max-heap (worst of the K best at root 0), then extract in
+   ascending order in O(K log K). Avoids building a full O(N log N) sorted-map
+   for cold :sort-limit queries."
+  [rows n sorts]
+  (if (or (nil? n) (<= (long n) 0) (nil? rows))
+    []
+    (let [n (long n)
+          uniq (if (set? rows) rows (into #{} rows))
+          total (count uniq)
+          cap (if (< n total) n total)]
+      (if (zero? cap)
+        []
+        (let [[kfn cmp] (make-sort-key-and-cmp sorts)
+              hkeys (object-array cap)
+              hrows (object-array cap)
+              sift-down!
+              (fn [^long sz k r]
+                (loop [i 0]
+                  (let [l (unchecked-inc (bit-shift-left i 1))
+                        rr (unchecked-inc l)]
+                    (if (< l sz)
+                      (let [best (if (and (< rr sz)
+                                          (pos? (cmp (aget hkeys rr) (aget hkeys l))))
+                                   rr l)
+                            bk (aget hkeys best)]
+                        (if (pos? (cmp bk k))
+                          (do
+                            (aset hkeys i bk)
+                            (aset hrows i (aget hrows best))
+                            (recur best))
+                          (do
+                            (aset hkeys i k)
+                            (aset hrows i r))))
+                      (do
+                        (aset hkeys i k)
+                        (aset hrows i r))))))
+              hsize
+              (long
+                (reduce
+                  (fn [^long sz row]
+                    (let [k (kfn row)]
+                      (if (< sz cap)
+                        ;; Sift up into max-heap
+                        (do
+                          (loop [i sz]
+                            (if (pos? i)
+                              (let [p (unsigned-bit-shift-right (unchecked-dec i) 1)
+                                    pk (aget hkeys p)]
+                                (if (pos? (cmp k pk))
+                                  (do
+                                    (aset hkeys i pk)
+                                    (aset hrows i (aget hrows p))
+                                    (recur p))
+                                  (do
+                                    (aset hkeys i k)
+                                    (aset hrows i row))))
+                              (do
+                                (aset hkeys 0 k)
+                                (aset hrows 0 row))))
+                          (unchecked-inc sz))
+                        ;; Full heap: only insert if strictly better than root (worst)
+                        (do
+                          (when (neg? (cmp k (aget hkeys 0)))
+                            (sift-down! cap k row))
+                          sz))))
+                  0
+                  uniq))]
+          (if (zero? hsize)
+            []
+            ;; Extract max-heap into reverse positions -> exact ascending order
+            (let [out (object-array hsize)]
+              (loop [rem hsize]
+                (when (pos? rem)
+                  (let [rem1 (unchecked-dec rem)]
+                    (aset out rem1 (aget hrows 0))
+                    (when (pos? rem1)
+                      (sift-down! rem1 (aget hkeys rem1) (aget hrows rem1)))
+                    (recur rem1))))
+              (vec out))))))))
+
+(defn- cold-sort-limit
+  "One-shot bounded top-K node for cold (:no-mat*) :sort-limit queries."
+  [graph self left n sorts]
+  (let [sid (id self)
+        [mget mset] (mem self)]
+    {:deps [left]
+     :provide (fn [db] (get-in db [sid :view]))
+     :flow
+     (flow
+       left
+       (fn [db inserted deleted forward]
+         (let [prev (mget db)
+               rows (merge-cold-rows (:rows prev) inserted deleted)
+               new-v (bounded-top-k rows n sorts)
+               old-v (get-in db [sid :view])
+               db (-> (mset db {:rows rows})
+                      (assoc-in [sid :view] new-v))]
+           (if prev
+             (forward db new-v old-v)
+             (if (seq new-v)
+               (forward db new-v nil)
+               db)))))}))
+
+;; ---------------------------------------------------------------------------
+;; Query optimizer passes (Rayforce-inspired):
+;; 1. Idiom rewrites: [:or [= col c1] [= col c2] ...] -> [contains? #{c1 c2 ...} col]
+;; 2. Constant folding & boolean simplification
+;; 3. Static selectivity + eval-cost filter reordering (exception-safe)
+;; 4. Algebraic cold-query rewrites: drop redundant :sort before :agg, merge
+;;    adjacent :where, and predicate pushdown below :extend, :select, :without,
+;;    :rename, grouped :agg (HAVING), and :join / :left-join.
+
+(def ^:private total-unary-preds
+  #{nil? some? true? false? boolean? number? int? integer? string? keyword? map? vector? set?})
+
+(def ^:private expensive-fns
+  #{re-find re-matches str/includes? str/starts-with? str/ends-with? str/lower-case str/upper-case})
+
+(defn- total-pred?
+  "True when `expr` is guaranteed never to throw on any map row (even with
+   missing keys, nils, or mixed column types). Reordering only moves total
+   predicates ahead of non-total predicates so type/null guards like
+   [:where [number? :x] [> :x 10]] or [:where [string? :s] [re-find #\"a\" :s]]
+   are never inverted."
+  [expr]
+  (cond
+    (e/const-expr? expr) true
+    (keyword? expr) true
+    (vector? expr)
+    (if (empty? expr)
+      true
+      (let [op (nth expr 0)
+            cnt (count expr)]
+        (cond
+          (or (= op :and) (= op :or))
+          (every? total-pred? (subvec expr 1))
+
+          (= op :not)
+          (and (= cnt 2) (total-pred? (nth expr 1)))
+
+          (or (identical? op =) (identical? op not=))
+          (and (= cnt 3)
+               (let [a (nth expr 1) b (nth expr 2)]
+                 (and (or (keyword? a) (e/const-expr? a))
+                      (or (keyword? b) (e/const-expr? b)))))
+
+          (identical? op contains?)
+          (and (= cnt 3)
+               (e/const-expr? (nth expr 1))
+               (set? (e/unwrap-const (nth expr 1)))
+               (keyword? (nth expr 2)))
+
+          (contains? total-unary-preds op)
+          (and (= cnt 2) (keyword? (nth expr 1)))
+
+          :else false)))
+    :else false))
+
+(defn- pred-cost-score
+  "Lower score = evaluate earlier (more selective and/or cheaper)."
+  [expr unique-cols]
+  (cond
+    (e/const-expr? expr) 0
+    (keyword? expr) 45
+    (vector? expr)
+    (if (empty? expr)
+      0
+      (let [op (nth expr 0)]
+        (cond
+          (identical? op =)
+          (if-some [dt (e/destructure-const-test expr)]
+            (let [col (:row dt)
+                  c (:const dt)]
+              (cond
+                (contains? unique-cols col) 5
+                (boolean? c) 45
+                (keyword? col) 10
+                :else 20))
+            25)
+
+          (identical? op contains?)
+          (if (and (= 3 (count expr))
+                   (e/const-expr? (nth expr 1))
+                   (set? (e/unwrap-const (nth expr 1))))
+            (+ 15 (min 20 (count (e/unwrap-const (nth expr 1)))))
+            60)
+
+          (identical? op not=) 25
+          (contains? total-unary-preds op) (if (or (identical? op nil?) (identical? op some?)) 25 28)
+          (or (identical? op <) (identical? op <=) (identical? op >) (identical? op >=)
+              (identical? op e/<) (identical? op e/<=) (identical? op e/>) (identical? op e/>=)) 30
+          (= op :not) (+ 2 (if (= 2 (count expr)) (pred-cost-score (nth expr 1) unique-cols) 40))
+          (or (= op :and) (= op :or))
+          (+ 5 (reduce (fn [^long acc x] (+ acc (pred-cost-score x unique-cols))) 0 (subvec expr 1)))
+          (contains? expensive-fns op) 120
+          :else 80)))
+    :else 80))
+
+(defn- extract-or-eq-member
+  "If `expr` is `[= col const]`, `[= const col]`, or `[contains? set-const col]`
+   with a pure (non-implicit-op) column expr, return [col vals-set]; else nil."
+  [expr]
+  (when (and (vector? expr) (= 3 (count expr)))
+    (let [op (nth expr 0)]
+      (cond
+        (identical? op =)
+        (when-some [dt (e/destructure-const-test expr)]
+          (let [col (:row dt)]
+            (when (and (not (has-implicit-op? col))
+                       (not (fn? col)))
+              [col #{(:const dt)}])))
+
+        (identical? op contains?)
+        (let [c (nth expr 1)
+              col (nth expr 2)]
+          (when (and (e/const-expr? c)
+                     (set? (e/unwrap-const c))
+                     (not (has-implicit-op? col))
+                     (not (fn? col)))
+            [col (e/unwrap-const c)]))
+
+        :else nil))))
+
+(defn- rewrite-or-to-contains
+  "Rewrite [:or [= :a 1] [= :a 2] ...] -> [contains? #{1 2 ...} :a] when all
+   disjuncts test the same column expression against constants."
+  [args]
+  (when (>= (count args) 2)
+    (when-some [[col0 s0] (extract-or-eq-member (nth args 0))]
+      (loop [i 1 acc s0]
+        (if (< i (count args))
+          (when-some [[col s] (extract-or-eq-member (nth args i))]
+            (when (= col col0)
+              (recur (unchecked-inc i) (into acc s))))
+          (if (= 1 (count acc))
+            [= col0 (first acc)]
+            [contains? acc col0]))))))
+
+(defn- fold-const-cmp [expr]
+  (if (and (vector? expr) (= 3 (count expr)))
+    (let [op (nth expr 0)
+          a (nth expr 1)
+          b (nth expr 2)]
+      (if (and (e/const-expr? a) (e/const-expr? b))
+        (let [va (e/unwrap-const a)
+              vb (e/unwrap-const b)]
+          (cond
+            (identical? op =) (= va vb)
+            (identical? op not=) (not= va vb)
+            (or (identical? op <) (identical? op e/<)) (try (e/< va vb) (catch Throwable _ expr))
+            (or (identical? op <=) (identical? op e/<=)) (try (e/<= va vb) (catch Throwable _ expr))
+            (or (identical? op >) (identical? op e/>)) (try (e/> va vb) (catch Throwable _ expr))
+            (or (identical? op >=) (identical? op e/>=)) (try (e/>= va vb) (catch Throwable _ expr))
+            :else expr))
+        expr))
+    expr))
+
+(defn- flatten-bool-op [op args]
+  (reduce (fn [acc x]
+            (if (and (vector? x) (seq x) (= op (nth x 0)))
+              (into acc (flatten-bool-op op (subvec x 1)))
+              (conj acc x)))
+          []
+          args))
+
+(defn- normalize-where-expr
+  "Recursively simplify a :where predicate: flatten nested :and/:or, fold
+   constant comparisons & boolean identities, and rewrite homogeneous
+   [:or [= col c1] [= col c2] ...] into [contains? #{c1 c2 ...} col]."
+  [expr]
+  (if-not (and (vector? expr) (seq expr))
+    expr
+    (let [op (nth expr 0)]
+      (cond
+        (= op :and)
+        (let [flat (mapv normalize-where-expr (flatten-bool-op :and (subvec expr 1)))]
+          (loop [i 0 acc [] all-total? true]
+            (if (< i (count flat))
+              (let [x (nth flat i)]
+                (cond
+                  (true? x) (recur (unchecked-inc i) acc all-total?)
+                  (and (or (false? x) (nil? x)) all-total?) false
+                  :else (recur (unchecked-inc i) (conj acc x) (and all-total? (total-pred? x)))))
+              (case (count acc)
+                0 true
+                1 (nth acc 0)
+                (into [:and] acc)))))
+
+        (= op :or)
+        (let [flat (mapv normalize-where-expr (flatten-bool-op :or (subvec expr 1)))]
+          (loop [i 0 acc [] all-total? true]
+            (if (< i (count flat))
+              (let [x (nth flat i)]
+                (cond
+                  (or (false? x) (nil? x)) (recur (unchecked-inc i) acc all-total?)
+                  (and (true? x) all-total?) true
+                  :else (recur (unchecked-inc i) (conj acc x) (and all-total? (total-pred? x)))))
+              (case (count acc)
+                0 false
+                1 (nth acc 0)
+                (or (rewrite-or-to-contains acc)
+                    (into [:or] acc))))))
+
+        (and (= op :not) (= 2 (count expr)))
+        (let [x (normalize-where-expr (nth expr 1))]
+          (cond
+            (true? x) false
+            (or (false? x) (nil? x)) true
+            :else [:not x]))
+
+        :else
+        (fold-const-cmp expr)))))
+
+(defn- normalize-where-exprs
+  "Normalize a vector/seq of :where conjuncts: flatten top-level :and, simplify
+   booleans, and apply :or-of-equalities -> contains? rewrites."
+  [exprs]
+  (let [flat (mapv normalize-where-expr (flatten-bool-op :and exprs))]
+    (loop [i 0 acc [] all-total? true]
+      (if (< i (count flat))
+        (let [x (nth flat i)]
+          (cond
+            (true? x) (recur (unchecked-inc i) acc all-total?)
+            (and (or (false? x) (nil? x)) all-total?) [false]
+            :else (recur (unchecked-inc i) (conj acc x) (and all-total? (total-pred? x)))))
+        acc))))
+
+(defn- graph-unique-cols [graph table-key]
+  (if-some [tid (when (and graph table-key) (get (::tables graph) table-key))]
+    (letfn [(walk [deps acc]
+              (loop [xs (seq deps) acc acc]
+                (if xs
+                  (let [node (get graph (first xs))
+                        rv (:relvar node)
+                        h (when rv (r/head rv))]
+                    (cond
+                      (and h (= :unique (r/operator h)) (= 2 (count h)) (keyword? (nth h 1)))
+                      (recur (next xs) (conj acc (nth h 1)))
+
+                      (and rv (pass-through? rv))
+                      (recur (next xs) (walk (:dependents node) acc))
+
+                      :else
+                      (recur (next xs) acc)))
+                  acc)))]
+      (walk (:dependents (get graph tid)) #{}))
+    #{}))
+
+(defn- reorder-where-exprs
+  "Reorder :where conjuncts by static selectivity & evaluation cost while
+   preserving exception safety (total predicates sorted ahead of non-total
+   predicates, non-total predicates keep their relative order)."
+  ([exprs] (reorder-where-exprs exprs #{}))
+  ([exprs unique-cols]
+   (if (<= (count exprs) 1)
+     (vec exprs)
+     (let [totals (volatile! [])
+           non-totals (volatile! [])]
+       (doseq [e exprs]
+         (if (total-pred? e)
+           (vswap! totals conj e)
+           (vswap! non-totals conj e)))
+       (let [ts @totals
+             nts @non-totals]
+         (if (<= (count ts) 1)
+           (into ts nts)
+           (into (vec (sort-by #(pred-cost-score % unique-cols) ts)) nts)))))))
+
+(defn- written-cols
+  "Columns potentially overwritten by an :extend or :select binding form."
+  [binding]
+  (cond
+    (or (= binding :*) (= binding :relatum.engine/*)) retain-all
+    (keyword? binding) #{binding}
+    (coll? binding) (set binding)
+    :else retain-all))
+
+(defn- subst-col-expr [expr col-map]
+  (cond
+    (keyword? expr) (get col-map expr expr)
+    (vector? expr)
+    (if (empty? expr)
+      expr
+      (let [op (nth expr 0)]
+        (cond
+          (or (= op :_) (= op :relatum.engine/esc)) expr
+          (= op :relatum.engine/get)
+          (let [[_ k & more] expr]
+            (into [:relatum.engine/get (get col-map k k)] more))
+          (or (= op :?) (= op :relatum.engine/nil-safe)
+              (= op :!) (= op :relatum.engine/unsafe))
+          (if (>= (count expr) 2)
+            (into [op (nth expr 1)] (map #(subst-col-expr % col-map)) (subvec expr 2))
+            expr)
+          :else
+          (into [op] (map #(subst-col-expr % col-map)) (subvec expr 1)))))
+    :else expr))
+
+(defn- relvar-explicit-cols
+  "When `rv` ends in a :select step (without :*), return the exact set of
+   output columns it produces; otherwise nil."
+  [rv]
+  (when (and (vector? rv) (seq rv))
+    (let [last-step (peek rv)]
+      (when (and (vector? last-step)
+                 (or (= :select (nth last-step 0 nil))
+                     (= :select-unsafe (nth last-step 0 nil))))
+        (let [sels (subvec last-step 1)]
+          (when-not (some #(and (vector? %) (or (= :* (nth % 0 nil))
+                                                (= :relatum.engine/* (nth % 0 nil))))
+                          sels)
+            (set (selection-deps sels))))))))
+
+(defn- append-where-step [rv exprs]
+  (if (empty? exprs)
+    rv
+    (let [rv (r/to-relvar rv)]
+      (if (and (vector? rv) (seq rv)
+               (vector? (peek rv)) (= :where (nth (peek rv) 0 nil)))
+        (conj (pop rv) (into (peek rv) exprs))
+        (conj rv (into [:where] exprs))))))
+
+(defn- push-where-past-step
+  "Try to push conjuncts of `[:where & exprs]` below `prev-step`.
+   Returns `[new-prev-steps remaining-exprs]` where `new-prev-steps` replaces
+   `prev-step` (possibly with pushed [:where ...] before it) and
+   `remaining-exprs` stay in a [:where ...] after `prev-step`."
+  [prev-step exprs]
+  (if (or (not (vector? prev-step)) (empty? prev-step) (empty? exprs))
+    [[prev-step] exprs]
+    (let [op (nth prev-step 0)]
+      (case op
+        :extend
+        (let [exts (subvec prev-step 1)
+              bound (reduce (fn [acc ex]
+                              (if (vector? ex)
+                                (cols-union acc (written-cols (nth ex 0 nil)))
+                                retain-all))
+                            #{} exts)]
+          (if (all-cols? bound)
+            [[prev-step] exprs]
+            (let [push (volatile! [])
+                  stay (volatile! [])]
+              (doseq [e exprs]
+                (let [cs (expr-cols e)]
+                  (if (and (not (has-implicit-op? e))
+                           (not (all-cols? cs))
+                           (empty? (set/intersection cs bound)))
+                    (vswap! push conj e)
+                    (vswap! stay conj e))))
+              (let [p @push s @stay]
+                (if (seq p)
+                  [[(into [:where] p) prev-step] s]
+                  [[prev-step] exprs])))))
+
+        :select
+        (let [sels (subvec prev-step 1)
+              overwritten (reduce (fn [acc s]
+                                    (if (vector? s)
+                                      (cols-union acc (written-cols (nth s 0 nil)))
+                                      acc))
+                                  #{} sels)]
+          (if (all-cols? overwritten)
+            [[prev-step] exprs]
+            (let [plain (into #{} (filter keyword?) sels)
+                  pass-through (set/difference plain overwritten)
+                  push (volatile! [])
+                  stay (volatile! [])]
+              (doseq [e exprs]
+                (let [cs (expr-cols e)]
+                  (if (and (not (has-implicit-op? e))
+                           (not (all-cols? cs))
+                           (seq cs)
+                           (set/subset? cs pass-through))
+                    (vswap! push conj e)
+                    (vswap! stay conj e))))
+              (let [p @push s @stay]
+                (if (seq p)
+                  [[(into [:where] p) prev-step] s]
+                  [[prev-step] exprs])))))
+
+        :without
+        (let [dropped (set (subvec prev-step 1))
+              push (volatile! [])
+              stay (volatile! [])]
+          (doseq [e exprs]
+            (let [cs (expr-cols e)]
+              (if (and (not (has-implicit-op? e))
+                       (not (all-cols? cs))
+                       (empty? (set/intersection cs dropped)))
+                (vswap! push conj e)
+                (vswap! stay conj e))))
+          (let [p @push s @stay]
+            (if (seq p)
+              [[(into [:where] p) prev-step] s]
+              [[prev-step] exprs])))
+
+        :rename
+        (let [renames (nth prev-step 1 nil)]
+          (if (map? renames)
+            (let [touched (into (set (keys renames)) (vals renames))
+                  push (volatile! [])
+                  stay (volatile! [])]
+              (doseq [e exprs]
+                (let [cs (expr-cols e)]
+                  (if (and (not (has-implicit-op? e))
+                           (not (all-cols? cs))
+                           (empty? (set/intersection cs touched)))
+                    (vswap! push conj e)
+                    (vswap! stay conj e))))
+              (let [p @push s @stay]
+                (if (seq p)
+                  [[(into [:where] p) prev-step] s]
+                  [[prev-step] exprs])))
+            [[prev-step] exprs]))
+
+        :agg
+        (let [cols (nth prev-step 1 nil)]
+          (if (and (coll? cols) (seq cols) (every? keyword? cols))
+            (let [gset (set cols)
+                  push (volatile! [])
+                  stay (volatile! [])]
+              (doseq [e exprs]
+                (let [cs (expr-cols e)]
+                  (if (and (not (has-implicit-op? e))
+                           (not (all-cols? cs))
+                           (seq cs)
+                           (set/subset? cs gset))
+                    (vswap! push conj e)
+                    (vswap! stay conj e))))
+              (let [p @push s @stay]
+                (if (seq p)
+                  [[(into [:where] p) prev-step] s]
+                  [[prev-step] exprs])))
+            [[prev-step] exprs]))
+
+        (:join :left-join)
+        (if (= 3 (count prev-step))
+          (let [[jop right clause] prev-step
+                inner? (= :join jop)]
+            (if (map? clause)
+              (let [right-rv (r/to-relvar right)
+                    r-explicit (relvar-explicit-cols right-rv)
+                    ;; Right-join-key equivalence map (only when each rk maps to one keyword lk)
+                    rk->lk (when inner?
+                             (let [rvals (vals clause)]
+                               (when (= (count rvals) (count (set rvals)))
+                                 (reduce-kv (fn [m lk rk]
+                                              (if (and (keyword? lk) (keyword? rk))
+                                                (assoc m rk lk)
+                                                m))
+                                            {} clause))))
+                    rk-set (if rk->lk (set (keys rk->lk)) #{})
+                    push-l (volatile! [])
+                    push-r (volatile! [])
+                    stay (volatile! [])]
+                (doseq [e exprs]
+                  (let [cs (expr-cols e)]
+                    (cond
+                      ;; Inner join: predicate solely on right join key(s) -> push to BOTH sides!
+                      (and inner?
+                           (not (has-implicit-op? e))
+                           (not (all-cols? cs))
+                           (seq cs)
+                           (seq rk-set)
+                           (set/subset? cs rk-set))
+                      (do
+                        (vswap! push-r conj e)
+                        (vswap! push-l conj (subst-col-expr e rk->lk)))
+
+                      ;; Explicit right :select columns: disjoint cols belong solely to left
+                      (and r-explicit
+                           (not (has-implicit-op? e))
+                           (not (all-cols? cs))
+                           (seq cs)
+                           (empty? (set/intersection cs r-explicit)))
+                      (vswap! push-l conj e)
+
+                      ;; Inner join with explicit right :select: cols subset of right push to right
+                      (and inner?
+                           r-explicit
+                           (not (has-implicit-op? e))
+                           (not (all-cols? cs))
+                           (seq cs)
+                           (set/subset? cs r-explicit))
+                      (vswap! push-r conj e)
+
+                      :else
+                      (vswap! stay conj e))))
+                (let [pl @push-l pr @push-r st @stay]
+                  (if (or (seq pl) (seq pr))
+                    (let [new-right (if (seq pr) (append-where-step right-rv pr) right)
+                          new-join [jop new-right clause]]
+                      [(if (seq pl) [(into [:where] pl) new-join] [new-join]) st])
+                    [[prev-step] exprs])))
+              [[prev-step] exprs]))
+          [[prev-step] exprs])
+
+        [[prev-step] exprs]))))
+
+(defn- optimize-cold-steps-once [graph steps]
+  (let [n (count steps)]
+    (loop [i 0 out []]
+      (if (< i n)
+        (let [step (nth steps i)
+              op (when (vector? step) (nth step 0 nil))]
+          (cond
+            ;; Drop redundant :sort immediately before :agg
+            (and (= :sort op)
+                 (< (unchecked-inc i) n)
+                 (let [nxt (nth steps (unchecked-inc i))]
+                   (and (vector? nxt) (= :agg (nth nxt 0 nil)))))
+            (recur (unchecked-inc i) out)
+
+            ;; Normalize, merge, and push down :where
+            (= :where op)
+            (let [raw-exprs (subvec step 1)
+                  ;; Merge with immediately preceding :where if present
+                  [out merged] (if (and (seq out)
+                                        (vector? (peek out))
+                                        (= :where (nth (peek out) 0 nil)))
+                                 [(pop out) (into (subvec (peek out) 1) raw-exprs)]
+                                 [out raw-exprs])
+                  norm (normalize-where-exprs merged)]
+              (cond
+                ;; Tautology [:where true] -> drop step
+                (empty? norm)
+                (recur (unchecked-inc i) out)
+
+                ;; Contradiction [:where false] -> short-circuit prefix to [[:const []]]
+                (and (= 1 (count norm)) (false? (nth norm 0)))
+                (recur (unchecked-inc i) [[:const []]])
+
+                ;; Try pushing predicates past the immediately preceding step
+                (seq out)
+                (let [prev (peek out)
+                      [replaced remaining] (push-where-past-step prev norm)
+                      out2 (into (pop out) replaced)
+                      out3 (if (seq remaining)
+                             (conj out2 (into [:where] remaining))
+                             out2)]
+                  (recur (unchecked-inc i) out3))
+
+                :else
+                (recur (unchecked-inc i) (conj out (into [:where] norm)))))
+
+            :else
+            (recur (unchecked-inc i) (conj out step))))
+        out))))
+
+(defn- finalize-where-order [graph steps]
+  (let [tk (when (and (seq steps)
+                      (vector? (nth steps 0))
+                      (or (= :from (nth (nth steps 0) 0 nil))
+                          (= :table (nth (nth steps 0) 0 nil)))
+                      (= 2 (count (nth steps 0)))
+                      (keyword? (nth (nth steps 0) 1)))
+             (nth (nth steps 0) 1))
+        ucols (graph-unique-cols graph tk)]
+    (mapv (fn [step]
+            (if (and (vector? step)
+                     (or (= :where (nth step 0 nil))
+                         (= :where* (nth step 0 nil))))
+              (let [op (nth step 0)
+                    exprs (subvec step 1)
+                    norm (if (= :where op) (normalize-where-exprs exprs) exprs)
+                    reordered (reorder-where-exprs norm ucols)]
+                (into [op] reordered))
+              step))
+          steps)))
+
+(defn optimize-cold-query
+  "Semantics-preserving algebraic & predicate optimizer for cold read-only
+   queries. Has an O(1) zero-allocation bypass for simple single-clause queries
+   so indexed point lookups pay no rewrite cost."
+  [graph query]
+  (if-not (and (vector? query) (seq query))
+    query
+    ;; Fast zero-alloc bypass for simple 1-step or [[:from :t] [:where [= :k c]]]
+    (let [n (count query)]
+      (if (or (= 1 n)
+              (and (= 2 n)
+                   (let [s0 (nth query 0)
+                         s1 (nth query 1)]
+                     (and (vector? s0) (= 2 (count s0))
+                          (or (= :from (nth s0 0 nil)) (= :table (nth s0 0 nil)))
+                          (keyword? (nth s0 1))
+                          (vector? s1) (= 2 (count s1)) (= :where (nth s1 0 nil))
+                          (let [e0 (nth s1 1)]
+                            (and (vector? e0) (= 3 (count e0))
+                                 (identical? = (nth e0 0))
+                                 (keyword? (nth e0 1))
+                                 (e/const-expr? (nth e0 2))))))))
+        query
+        ;; Recursively optimize nested subqueries in :from / :join / :left-join first
+        (let [steps0 (mapv (fn [step]
+                             (if-not (and (vector? step) (seq step))
+                               step
+                               (case (nth step 0)
+                                 :from (let [t (nth step 1 nil)]
+                                         (if (vector? t)
+                                           [:from (optimize-cold-query graph t)]
+                                           step))
+                                 (:join :left-join)
+                                 (let [jop (nth step 0)
+                                       pairs (partition-all 2 (subvec step 1))]
+                                   (into [jop]
+                                         (mapcat (fn [[r c]]
+                                                   (let [r' (if (vector? r)
+                                                              (optimize-cold-query graph r)
+                                                              r)]
+                                                     (if (some? c) [r' c] [r']))))
+                                         pairs))
+                                 step)))
+                           query)
+              ;; Fixed-point rewrite pass (bounded to 8 iterations)
+              steps1 (loop [k 0 cur steps0]
+                       (if (< k 8)
+                         (let [nxt (optimize-cold-steps-once graph cur)]
+                           (if (= nxt cur)
+                             cur
+                             (recur (unchecked-inc k) nxt)))
+                         cur))]
+          ;; Optimize any newly pushed right-hand join subqueries & reorder filters
+          (let [steps2 (mapv (fn [step]
+                               (if (and (vector? step)
+                                        (= 3 (count step))
+                                        (or (= :join (nth step 0))
+                                            (= :left-join (nth step 0)))
+                                        (vector? (nth step 1)))
+                                 [(nth step 0) (optimize-cold-query graph (nth step 1)) (nth step 2)]
+                                 step))
+                             steps1)]
+            (finalize-where-order graph steps2)))))))
+
 (defn where-plans
   [graph relvar exprs]
-  (let [indexes (find-indexes graph relvar)
+  (let [exprs (normalize-where-exprs exprs)
+        indexes (find-indexes graph relvar)
         init [{:relvar relvar}]]
-    (if (empty? indexes)
+    (if (or (empty? indexes) (empty? exprs))
       [{:type :scan
         :relvar relvar
         :exprs exprs}]
@@ -1744,7 +2807,6 @@
                     (reduce #(merge-with-alts %1 (optimise %1 %2)) alts exprs))
 
                   (and (= contains? (e/operator expr))
-                       (init? alts)
                        (set? (contains-const expr)))
                   (let [[_ _ d] expr
                         indexes (with-expr d)
@@ -2392,11 +3454,11 @@
         (let [[_ & exprs] head]
           (if *no-mat*
             (optimise-where graph left exprs)
-            (add-implicit-joins #(conj left [where (where-pred exprs)]))))
+            (add-implicit-joins #(conj left [where-fast (where-pred-raw exprs) (where-pred exprs)]))))
 
         :where*
         (let [[_ & exprs] head]
-          (add-implicit-joins #(conj left [where (where-pred exprs)])))
+          (add-implicit-joins #(conj left [where-fast (where-pred-raw exprs) (where-pred exprs)])))
 
         :without
         (let [[_ & cols] head]
@@ -2550,9 +3612,11 @@
           (conj btree [save-view view-fn]))
 
         :sort-limit
-        (let [[_ n & sorts] head
-              [btree view-fn] (find-sort-btree graph left sorts)]
-          (conj btree [save-limited-view (comp #(take n %) view-fn)]))
+        (let [[_ n & sorts] head]
+          (if (and *no-mat* (not-any? has-implicit-op? sorts))
+            (conj left [cold-sort-limit n sorts])
+            (let [[btree view-fn] (find-sort-btree graph left sorts)]
+              (conj btree [save-limited-view (comp #(take n %) view-fn)]))))
 
         (u/raise "Unknown dataflow operator, check for typos.")))))
 
@@ -2927,22 +3991,278 @@
           graph (del-from-graph graph mat-relvar)]
       (sg db graph))))
 
+(defn- direct-index-rank [itype depth]
+  (+ (if (= depth 1) 100 0)
+     (case itype :unique 30 :hash 20 :btree 10 0)
+     (- depth)))
+
+(defn- scan-direct-eq-deps [graph deps col-expr best-id best-type best-depth best-score]
+  (loop [xs (seq deps)
+         bid best-id
+         btype best-type
+         bdepth best-depth
+         bscore best-score]
+    (if xs
+      (let [cid (first xs)
+            node (get graph cid)
+            rv (:relvar node)]
+        (if rv
+          (let [h (r/head rv)
+                op (r/operator h)]
+            (cond
+              (or (identical? op :unique) (identical? op :hash) (identical? op :btree))
+              (let [depth (dec (count h))]
+                (if (and (pos? depth) (= col-expr (nth h 1)))
+                  (let [sc (direct-index-rank op depth)]
+                    (if (> sc bscore)
+                      (recur (next xs) cid op depth sc)
+                      (recur (next xs) bid btype bdepth bscore)))
+                  (recur (next xs) bid btype bdepth bscore)))
+
+              (pass-through? rv)
+              (let [[cid2 t2 d2 s2] (scan-direct-eq-deps graph (:dependents node) col-expr bid btype bdepth bscore)]
+                (recur (next xs) cid2 t2 d2 s2))
+
+              :else
+              (recur (next xs) bid btype bdepth bscore)))
+          (recur (next xs) bid btype bdepth bscore)))
+      [bid btype bdepth bscore])))
+
+(defn- find-direct-eq-index
+  "Allocation-light lookup for a maintained index on `table-key` whose leading
+   indexed expression equals `col-expr`. Returns [idx-id itype depth] or nil,
+   preferring exact-depth :unique > :hash > :btree over deeper composites."
+  [graph table-key col-expr]
+  (when-some [tid (get (::tables graph) table-key)]
+    (when-some [deps (:dependents (get graph tid))]
+      (let [[bid btype bdepth _] (scan-direct-eq-deps graph deps col-expr nil nil 0 -1000000)]
+        (when (some? bid)
+          [bid btype bdepth])))))
+
+(defn- lookup-from-direct-index [graph idx-id itype depth cval]
+  (when-some [mem (:mem (get graph idx-id))]
+    (when-some [hit (get mem cval)]
+      (if (= 1 depth)
+        (if (identical? :unique itype)
+          (index-leaf-rows hit)
+          hit)
+        (if (identical? :unique itype)
+          (enumerate-unique-rows hit (dec depth))
+          (enumerate-nested-map-of-sets hit (dec depth)))))))
+
+(defn- lookup-set-from-direct-index [graph idx-id itype depth cset]
+  (when-some [mem (:mem (get graph idx-id))]
+    (let [out (transient [])]
+      (reduce (fn [acc v]
+                (if-some [hit (get mem v)]
+                  (let [rows (if (= 1 depth)
+                               (if (identical? :unique itype)
+                                 (index-leaf-rows hit)
+                                 hit)
+                               (if (identical? :unique itype)
+                                 (enumerate-unique-rows hit (dec depth))
+                                 (enumerate-nested-map-of-sets hit (dec depth))))]
+                    (reduce conj! acc rows))
+                  acc))
+              out
+              cset)
+      (persistent! out))))
+
+(defn- apply-direct-step
+  "Apply one pure read-only pipeline step to `rows`, returning transformed rows
+   or ::no-direct if the step requires the full dataflow engine."
+  [rows step]
+  (let [op (first step)]
+    (case op
+      (:where :where*)
+      (let [exprs (subvec step 1)]
+        (if (some has-implicit-op? exprs)
+          ::no-direct
+          (filter-rows-fast exprs rows)))
+
+      :select
+      (let [selections (subvec step 1)]
+        (if (some has-implicit-op? selections)
+          ::no-direct
+          (let [extensions (filterv vector? selections)
+                deps (selection-deps selections)
+                proj (project-fn deps)]
+            (if (seq extensions)
+              (let [ef-raw (extend-fn-raw extensions)]
+                (map-set-fast (fn [row] (proj (ef-raw row)))
+                              #(comp proj (extend-fn extensions))
+                              rows))
+              (let [out (transient #{})]
+                (reduce (fn [acc row] (conj! acc (proj row))) out rows)
+                (persistent! out))))))
+
+      :without
+      (let [wf (without-fn (subvec step 1))
+            out (transient #{})]
+        (reduce (fn [acc row] (conj! acc (wf row))) out rows)
+        (persistent! out))
+
+      :extend
+      (let [exts (subvec step 1)]
+        (if (some has-implicit-op? exts)
+          ::no-direct
+          (map-set-fast (extend-fn-raw exts) #(extend-fn exts) rows)))
+
+      :sort-limit
+      (let [[_ n & sorts] step]
+        (if (some has-implicit-op? sorts)
+          ::no-direct
+          (bounded-top-k rows n sorts)))
+
+      ::no-direct)))
+
+(defn- try-direct-cold-q
+  "Fast read-only path for cold queries starting with [:from :table] (or
+   [:table :table]) followed by simple read-only steps (:where, :select,
+   :without, :extend, :sort-limit). Avoids cloning the database graph,
+   allocating generations, and linking ephemeral dataflow nodes.
+   Returns ::no-direct whenever the query uses unsupported operators."
+  [db query]
+  (if-not (and (vector? query) (seq query))
+    ::no-direct
+    (let [step0 (nth query 0)]
+      (if-not (and (vector? step0)
+                   (or (= :from (nth step0 0 nil))
+                       (= :table (nth step0 0 nil)))
+                   (= 2 (count step0))
+                   (keyword? (nth step0 1)))
+        ::no-direct
+        (let [tk (nth step0 1)
+              nsteps (count query)]
+          (if (= 1 nsteps)
+            (get db tk)
+            (let [s1 (nth query 1)]
+              (if-not (vector? s1)
+                ::no-direct
+                (let [op1 (nth s1 0 nil)
+                      graph (gg db)
+                      raw-table (get db tk)
+                      graph-synced? (and (seq graph)
+                                         (identical? (get graph tk) raw-table))]
+                  (if (or (= :where op1) (= :where* op1))
+                    ;; Fast path for [:from :t] [:where ...] ...
+                    (let [exprs (subvec s1 1)]
+                      (if (some has-implicit-op? exprs)
+                        ::no-direct
+                        (let [init-rows
+                              (cond
+                                (empty? raw-table) nil
+
+                                ;; Ultra-fast 1-clause equality or contains? against a maintained index
+                                (and (= :where op1)
+                                     (= 1 (count exprs))
+                                     graph-synced?)
+                                (let [e0 (nth exprs 0)]
+                                  (cond
+                                    ;; Inline zero-alloc check for [= :col const] / [= const :col]
+                                    (and (vector? e0) (= 3 (count e0)) (identical? = (nth e0 0)))
+                                    (let [a (nth e0 1) b (nth e0 2)
+                                          ac? (e/const-expr? a) bc? (e/const-expr? b)]
+                                      (if (not= ac? bc?)
+                                        (let [col (if ac? b a)
+                                              cval (if ac? (e/unwrap-const a) (e/unwrap-const b))]
+                                          (if-some [[idx-id itype depth]
+                                                    (find-direct-eq-index graph tk col)]
+                                            (lookup-from-direct-index graph idx-id itype depth cval)
+                                            (filter-rows-fast exprs raw-table)))
+                                        (filter-rows-fast exprs raw-table)))
+
+                                    ;; Direct index lookup for [contains? #{...} col]
+                                    (and (vector? e0) (= 3 (count e0))
+                                         (identical? contains? (nth e0 0))
+                                         (e/const-expr? (nth e0 1))
+                                         (set? (e/unwrap-const (nth e0 1))))
+                                    (let [cset (e/unwrap-const (nth e0 1))
+                                          col (nth e0 2)]
+                                      (if-some [[idx-id itype depth]
+                                                (find-direct-eq-index graph tk col)]
+                                        (lookup-set-from-direct-index graph idx-id itype depth cset)
+                                        (filter-rows-fast exprs raw-table)))
+
+                                    ;; General index plan (e.g. btree range)
+                                    :else
+                                    (let [base [[:table tk]]
+                                          plan (choose-plan (where-plans graph base exprs))]
+                                      (if (= :lookup (:type plan))
+                                        ::no-direct
+                                        (filter-rows-fast exprs raw-table)))))
+
+                                ;; Multi-clause :where with maintained indexes: let planner choose
+                                (and (= :where op1)
+                                     graph-synced?
+                                     (seq (find-indexes graph [[:table tk]])))
+                                (let [base [[:table tk]]
+                                      plan (choose-plan (where-plans graph base exprs))]
+                                  (if (= :lookup (:type plan))
+                                    ::no-direct
+                                    (filter-rows-fast exprs raw-table)))
+
+                                :else
+                                (filter-rows-fast exprs raw-table))]
+                          (if (identical? init-rows ::no-direct)
+                            ::no-direct
+                            (if (= 2 nsteps)
+                              init-rows
+                              (loop [i 2 rows init-rows]
+                                (if (< i nsteps)
+                                  (let [step (nth query i)
+                                        op (when (vector? step) (nth step 0 nil))]
+                                    (if (or (= :where op) (= :where* op)
+                                            (= :select op) (= :without op)
+                                            (= :extend op) (= :sort-limit op))
+                                      (if (empty? rows)
+                                        nil
+                                        (let [next-rows (apply-direct-step rows step)]
+                                          (if (identical? next-rows ::no-direct)
+                                            ::no-direct
+                                            (recur (unchecked-inc i) next-rows))))
+                                      ::no-direct))
+                                  rows)))))))
+                    ;; Leading non-where step (e.g. [:from :t] [:sort-limit ...])
+                    (if (or (= :select op1) (= :without op1)
+                            (= :extend op1) (= :sort-limit op1))
+                      (loop [i 1 rows raw-table]
+                        (if (< i nsteps)
+                          (let [step (nth query i)
+                                op (when (vector? step) (nth step 0 nil))]
+                            (if (or (= :where op) (= :where* op)
+                                    (= :select op) (= :without op)
+                                    (= :extend op) (= :sort-limit op))
+                              (if (empty? rows)
+                                nil
+                                (let [next-rows (apply-direct-step rows step)]
+                                  (if (identical? next-rows ::no-direct)
+                                    ::no-direct
+                                    (recur (unchecked-inc i) next-rows))))
+                              ::no-direct))
+                          rows))
+                      ::no-direct)))))))))))
+
 (defn qraw
   "A version of query who's return type is undefined, just some seqable/reducable collection of rows."
   [db query]
   (if (keyword? query)
     (query db)
-    (or
-      (let [graph (gg db)]
+    (let [graph (gg db)]
+      (or
         (when-some [node (graph (get-id graph query))]
           (or (:view node)
-              (:results node))))
-      (let [db (create-graph-if-missing db query)
-            db (materialize db query {:query true})
-            graph (gg db)]
-        (when-some [node (graph (get-id graph query))]
-          (or (:view node)
-              (:results node)))))))
+              (:results node)))
+        (let [opt-q (optimize-cold-query graph query)
+              direct (try-direct-cold-q db opt-q)]
+          (if (identical? direct ::no-direct)
+            (let [db (create-graph-if-missing db opt-q)
+                  db (materialize db opt-q {:query true})
+                  graph (gg db)]
+              (when-some [node (graph (get-id graph opt-q))]
+                (or (:view node)
+                    (:results node))))
+            direct))))))
 
 (defn q
   [db query]

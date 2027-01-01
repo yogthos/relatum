@@ -17,7 +17,11 @@ it, so `engine_test.clj` (110 tests) is the port's acceptance gate.
 - `relatum.engine.dataflow` — the incremental engine itself: graph
   construction, nodes, transaction application, net-delta cancellation,
   materialized column pruning (`:retain`), index-backed count shortcuts, cold
-  batch aggregation, deferred unique validation, and plan/work reporting.
+  batch aggregation, smaller-side cold hash joins, direct cold index lookups,
+  O(N log K) bounded-heap `:sort-limit`, algebraic cold-query optimization
+  (`:or`-of-equalities to `contains?`, predicate pushdown, exception-safe
+  selectivity filter reordering), hoisted batch `try/catch`, deferred unique
+  validation, and plan/work reporting.
 - `relatum.engine.relvar` / `expr` / `util` / `agg_index` — relvar shape,
   expression compilation, shared helpers, aggregate index trees.
 - `relatum.engine.db` — the `Database` deftype that carries the dataflow
@@ -51,8 +55,19 @@ verdicts into exceptions or engine ops.
   references (through the parent's pk index when the db keeps one), then
   transacts. Also serves nested access: `index` reads a named nested map
   strictly, `ensure-index` installs one declared after the db was built.
-- `relatum.graph` — CSR graph algorithms over any two-column edge table or
-  query, with PageRank's iterative numeric kernel compiled via `jolt.native`.
+- `relatum.graph` — sorted-CSR graph algorithms over any two-column edge table
+  or query (`bfs`, `dfs`, `dijkstra`, `shortest-path`, `has-edge?`, `pagerank`,
+  `connected-components`, `topsort`, `louvain`, `clustering-coefficient`,
+  `betweenness`, `closeness`, `mst`, LFTJ `triangle-count`/`triangles`),
+  compiled via `jolt.native`.
+- `relatum.csv` — RFC 4180 CSV parser and schema-directed typed row loader with
+  `jolt.native` `^bytes` structural scanning and primitive numeric/bool parsing.
+- `relatum.columnar` — opt-in cached columnar mirror over Relatum tables with
+  primitive/dictionary columns, 1024-row chunk zone maps, three-tier morsel
+  selection, AOT `defnative` analytical kernels (filters, aggregates, dense &
+  mixed-radix composite group-by, chunk-pruned Top-K, open-addressing hash
+  join, exact and HyperLogLog count-distinct), and `(jolt.native/jit?)`-gated
+  `native-fn` expression fusion.
 - `relatum.query` — a single-arity `rows`/`insert` over the engine. It exists
   because writ's `ann` rejects multi-arity fns and the engine's `q` and
   `transact` are variadic, so a signature could not be given to them

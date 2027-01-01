@@ -3,7 +3,9 @@
 (require '[relatum.schema :as s]
          '[relatum.core :as rc]
          '[relatum.engine :as rel]
-         '[relatum.csv :as csv])
+         '[relatum.csv :as csv]
+         '[relatum.graph :as g]
+         '[relatum.columnar :as col])
 
 (def failures (atom 0))
 
@@ -763,6 +765,75 @@
 (check "csv: parse and write"
        [(csv/parse "a,\"b,c\",,\"\"") (csv/write [["a" "b,c" nil ""]])]
        [[["a" "b,c" nil ""]] "a,\"b,c\",,\"\"\n"])
+
+;; ---- graphs.md: new native algorithms -----------------------------------
+
+(let [gr (g/graph [{:src :a :dst :b :weight 1.0}
+                   {:src :b :dst :c :weight 2.0}
+                   {:src :a :dst :c :weight 5.0}])]
+  (check "graphs: has-edge?" [(g/has-edge? gr :a :b) (g/has-edge? gr :c :a)] [true false])
+  (check "graphs: topsort" (mapv :node (g/topsort gr)) [:a :b :c])
+  (check "graphs: triangle-count" (g/triangle-count gr) 1)
+  (check "graphs: triangles" (count (g/triangles gr)) 1)
+  (check "graphs: mst total weight" (reduce + (map :weight (g/mst gr))) 3.0)
+  (check "graphs: louvain covers nodes" (set (map :node (g/louvain gr))) #{:a :b :c})
+  (check "graphs: clustering-coefficient"
+         (every? #(<= 0.0 (:coefficient %) 1.0) (g/clustering-coefficient gr)) true)
+  (check "graphs: betweenness covers nodes" (set (map :node (g/betweenness gr))) #{:a :b :c})
+  (check "graphs: closeness covers nodes" (set (map :node (g/closeness gr))) #{:a :b :c}))
+
+;; ---- queries.md: :or-of-equalities index lookup -------------------------
+
+(let [db (rel/mat (rel/transact {} {:emp [{:id 1 :dept "eng"}
+                                          {:id 2 :dept "ops"}
+                                          {:id 3 :dept "hr"}]})
+                  [[:from :emp] [:hash :dept]])
+      q [[:from :emp] [:where [:or [= :dept "eng"] [= :dept "ops"]]]]]
+  (check "queries: :or-of-equalities explains as :lookup"
+         (get-in (rel/explain db q) [:where 0 :type])
+         :lookup)
+  (check "queries: :or-of-equalities results"
+         (set (map :id (rel/q db q)))
+         #{1 2}))
+
+;; ---- columnar.md & readme: columnar analytics ---------------------------
+
+(let [db (rel/transact {} {:orders [{:id 1 :dept "eng" :status :open :qty 10 :price 20.0}
+                                    {:id 2 :dept "ops" :status :closed :qty 25 :price 15.0}
+                                    {:id 3 :dept "eng" :status :open :qty 30 :price 10.0}]
+                           :depts  [{:code "eng" :floor 1}
+                                    {:code "ops" :floor 2}]})
+      ct (col/columnize db :orders {:sort-by :id})
+      ct-depts (col/columnize db :depts)
+      sel (col/select-rows ct [:and [= :dept "eng"] [>= :qty 20]])]
+  (check "columnar: aggregate"
+         (col/aggregate ct {:n [:count] :total [:sum :qty] :mx [:max :price]})
+         {:n 3 :total 65 :mx 20.0})
+  (check "columnar: select-rows + rows"
+         (mapv :id (col/rows ct sel))
+         [3])
+  (check "columnar: compound numeric filter"
+         (set (map :id (col/filter ct [> [* :price :qty] 250.0])))
+         #{2 3})
+  (check "columnar: dense group-by"
+         (set (col/group-by ct [:dept] {:n [:count] :total [:sum :qty]}))
+         #{{:dept "eng" :n 2 :total 40} {:dept "ops" :n 1 :total 25}})
+  (check "columnar: composite group-by"
+         (set (col/group-by ct [:dept :status] {:n [:count] :total [:sum :qty]}))
+         #{{:dept "eng" :status :open :n 2 :total 40}
+           {:dept "ops" :status :closed :n 1 :total 25}})
+  (check "columnar: top-k"
+         (mapv :id (col/top-k ct 2 :price :desc))
+         [1 2])
+  (check "columnar: hash-join + join-rows"
+         (count (col/join-rows ct ct-depts :dept :code))
+         3)
+  (check "columnar: count-distinct"
+         (col/count-distinct ct :dept)
+         2)
+  (check "columnar: count-distinct-approx"
+         (pos? (col/count-distinct-approx ct :id))
+         true))
 
 ;; ---- exit ---------------------------------------------------------------
 
