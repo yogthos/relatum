@@ -7,6 +7,7 @@
   a validated row, but it is not the storage representation."
   (:refer-clojure :exclude [update])
   (:require [relatum.engine :as rel]
+            [relatum.engine.dataflow :as dataflow]
             [relatum.plan :as plan]
             [relatum.schema :as s]))
 
@@ -317,7 +318,7 @@
   [m depth unique?]
   (cond
     (nil? m) #{}
-    (zero? depth) (if unique? #{m} m)
+    (zero? depth) (if unique? (set (dataflow/index-leaf-rows m)) m)
     :else (into #{} (mapcat #(rows-under % (dec depth) unique?)) (vals m))))
 
 (defn lookup
@@ -436,16 +437,12 @@
   unique values), and a rejected update leaves the database untouched."
   [db table-name where f & args]
   (reporting
-    (let [rows (rel/q db [[:from table-name] [:where where]])]
-      ;; all deletes before all inserts: the unique constraint fires on the
-      ;; incremental flow, so an interleaved delete/insert of a swapped key
-      ;; would collide with a row the deletes have not reached yet
-      (apply rel/transact db
-             (concat (for [old rows] [:delete-exact table-name old])
-                     (for [old rows]
-                       (let [t (table! table-name)]
-                         [:insert table-name
-                          (s/coerce-row t (s/recompute-row t old (apply f old args)))])))))))
+    (let [t (table! table-name)]
+      (rel/transact db
+                    [:update table-name
+                     (fn [old]
+                       (s/coerce-row t (s/recompute-row t old (apply f old args))))
+                     where]))))
 
 (defn q
   "Run a query; `opts` as for relatum.engine/q, e.g {:sort [:name]}."
@@ -453,6 +450,16 @@
   ([db query opts] (rel/q db query opts)))
 
 (defn what-if [db query & ops] (apply rel/what-if db query ops))
+
+(defn explain
+  "Read-only explanation of a query's where-clause access paths. See
+  relatum.engine/explain for the returned data map."
+  ([db query] (rel/explain db query)))
+
+(defn explain-str
+  "Human-readable rendering of (explain db query)."
+  ([db query] (rel/explain-str db query))
+  ([explained] (rel/explain-str explained)))
 
 (defn delete
   "Delete the rows of `table-name` matching every `where` expression, or

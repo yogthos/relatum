@@ -2,6 +2,7 @@
   "Core dataflow implementation - the 'innards'. All functions in this namespace
   should be considered private."
   (:require [relatum.engine.agg-index :as gai]
+            [relatum.engine.native :as native]
             [relatum.engine.util :as u]
             [relatum.engine.expr :as e]
             [relatum.engine.relvar :as r]
@@ -159,6 +160,48 @@
     (if-some [[relvar f & tail] (seq more)]
       (recur (assoc ret (id relvar) f) tail)
       ret)))
+
+(defn- delta-empty? [coll]
+  (or (nil? coll)
+      (and (counted? coll) (zero? (count coll)))
+      (and (coll? coll) (empty? coll))))
+
+(defn- realize-delta [coll]
+  (cond
+    (nil? coll) nil
+    (or (set? coll) (vector? coll) (map? coll)) coll
+    (coll? coll) coll
+    :else (vec coll)))
+
+(defn- normalize-delta
+  "Cancels rows present in both the inserted and deleted deltas. Returns
+  [net-inserted net-deleted], with nil for an empty side."
+  [inserted deleted]
+  (let [ins (realize-delta inserted)
+        dels (realize-delta deleted)]
+    (cond
+      (and (delta-empty? ins) (delta-empty? dels)) [nil nil]
+
+      (delta-empty? dels)
+      [(if (delta-empty? ins) nil ins) nil]
+
+      (delta-empty? ins)
+      [nil dels]
+
+      :else
+      (let [ins-set (set ins)
+            del-set (set dels)
+            ni (into [] (comp (remove del-set) (distinct)) ins)
+            nd (into [] (comp (remove ins-set) (distinct)) dels)]
+        [(when (seq ni) ni)
+         (when (seq nd) nd)]))))
+
+(defn- normalize-forward [f]
+  (fn normalized-forward [db inserted deleted]
+    (let [[inserted deleted] (normalize-delta inserted deleted)]
+      (if (and (nil? inserted) (nil? deleted))
+        db
+        (f db inserted deleted)))))
 
 (def ^:dynamic *no-mat*
   "Bound by query for dataflow nodes that only being materialized for query, not to keep."
@@ -387,6 +430,20 @@
     (let [xf (apply comp (repeat (- depth 1) (mapcat vals)))]
       (eduction xf (vals m)))))
 
+(defn index-leaf-rows
+  "Rows stored at an index leaf. A :unique leaf normally holds a single row,
+  but while a deferred unique collision is pending inside a transaction it
+  holds a set of rows. Every unique-index consumer reads leaves through this
+  accessor."
+  [v]
+  (cond
+    (nil? v) nil
+    (set? v) (seq v)
+    :else [v]))
+
+(defn- enumerate-unique-rows [m depth]
+  (mapcat index-leaf-rows (enumerate-nested-map-of-maps m depth)))
+
 (defn- index-join-seek-fn [covering-index exprs row-exprs]
   (let [[_ & i-exprs] (r/head covering-index)
         exprs (vec exprs)
@@ -399,13 +456,13 @@
         expr-ord #(reduce-kv (fn [_ i expr] (when (= % expr) (reduced i))) nil exprs)]
     (case (count exprs)
       0 (if (unique? covering-index)
-          (fn [idx row] (enumerate-nested-map-of-maps idx depth))
+          (fn [idx row] (enumerate-unique-rows idx depth))
           (fn [idx row] (enumerate-nested-map-of-sets idx depth)))
       1 (let [[f] fns]
           (if (unique? covering-index)
             (if complete
-              (fn [idx row] (when-some [x (get idx (f row))] [x]))
-              (fn [idx row] (when-some [m (get idx (f row))] (enumerate-nested-map-of-maps m (dec depth)))))
+              (fn [idx row] (when-some [x (get idx (f row))] (index-leaf-rows x)))
+              (fn [idx row] (when-some [m (get idx (f row))] (enumerate-unique-rows m (dec depth)))))
             (if complete
               (fn [idx row] (get idx (f row)))
               (fn [idx row] (when-some [m (get idx (f row))] (enumerate-nested-map-of-sets m (dec depth)))))))
@@ -418,8 +475,8 @@
             path-fn (apply juxt path)]
         (if (unique? covering-index)
           (if complete
-            (fn [idx row] (when-some [x (get-in idx (path-fn row))] [x]))
-            (fn [idx row] (when-some [m (get-in idx (path-fn row))] (enumerate-nested-map-of-maps m remaining-depth))))
+            (fn [idx row] (when-some [x (get-in idx (path-fn row))] (index-leaf-rows x)))
+            (fn [idx row] (when-some [m (get-in idx (path-fn row))] (enumerate-unique-rows m remaining-depth))))
           (if complete
             (fn [idx row] (get-in idx (path-fn row)))
             (fn [idx row] (when-some [m (get-in idx (path-fn row))]
@@ -609,19 +666,69 @@
     (str "Unique constraint violation: " (str/join ", " (map e/safe-expr-str exprs))
          (when table (str " (table: " table ")")))))
 
+(def ^:dynamic *unique-violations* nil)
+
+(defn- unique-remove-row
+  "Remove row from the unique index along path ks. A key temporarily holding
+  several rows during a transaction is a set; deleting one row leaves the
+  others in place, collapsing back to a single row when one remains."
+  [m ks row]
+  (if-let [[k & more] (seq ks)]
+    (if (seq more)
+      (if-some [sub (get m k)]
+        (let [nsub (unique-remove-row sub more row)]
+          (cond
+            (nil? nsub) (dissoc m k)
+            (and (map? nsub) (empty? nsub)) (dissoc m k)
+            :else (assoc m k nsub)))
+        m)
+      (let [cur (get m k)]
+        (cond
+          (nil? cur) m
+          (set? cur) (let [s (disj cur row)]
+                       (cond
+                         (empty? s) (dissoc m k)
+                         (= 1 (count s)) (assoc m k (first s))
+                         :else (assoc m k s)))
+          (= cur row) (dissoc m k)
+          :else m)))
+    m))
+
 (defn save-unique [graph self left fns exprs]
-  (let [path (if (empty? fns) (constantly []) (apply juxt fns))
-        raise-violation (fn [old-row new-row] (u/raise (ukey-error left exprs)
-                                                       {:relatum.engine/error :unique-key-violation
-                                                        :relvar left,
-                                                        :old-row old-row,
-                                                        :new-row new-row}))
-        on-collision (fn on-collision [old-row new-row] (raise-violation old-row new-row))
-        replace-fn (fn [old-row row] (cond (nil? old-row) row
-                                           (= old-row row) row
-                                           :else (on-collision old-row row)))
-        add-row (fn [m row] (update-in m (path row) replace-fn row))
-        del-row (fn [m row] (u/dissoc-in m (path row)))
+  (let [node-id (id self)
+        path (if (empty? fns) (constantly []) (apply juxt fns))
+        record-violation!
+        (fn [p old-row new-row]
+          (if-some [violations *unique-violations*]
+            (let [k [node-id p]]
+              (when-not (contains? violations k)
+                (set! *unique-violations*
+                      (assoc violations k
+                             {:node-id node-id
+                              :relvar left
+                              :exprs exprs
+                              :old-row old-row
+                              :new-row new-row
+                              :path p}))))
+            (u/raise (ukey-error left exprs)
+                     {:relatum.engine/error :unique-key-violation
+                      :relvar left
+                      :old-row old-row
+                      :new-row new-row})))
+        replace-fn (fn [old-row row p]
+                     (cond
+                       (nil? old-row) row
+                       (set? old-row) (if (contains? old-row row)
+                                        old-row
+                                        (do (record-violation! p (first old-row) row)
+                                            (conj old-row row)))
+                       (= old-row row) old-row
+                       :else (do (record-violation! p old-row row)
+                                 #{old-row row})))
+        add-row (fn [m row]
+                  (let [p (path row)]
+                    (update-in m p replace-fn row p)))
+        del-row (fn [m row] (unique-remove-row m (path row) row))
         [mget mset] (mem self)]
     {:deps [left]
      :flow (flow left (fn [db inserted deleted forward]
@@ -632,7 +739,9 @@
                               m (reduce add-row m inserted)
                               db (mset db m)]
                           (forward db inserted deleted))))
-     :provide (fn [db] (when-some [m (not-empty (mget db))] (enumerate-nested-map-of-maps m (count fns))))}))
+     :provide (fn [db]
+                (when-some [m (not-empty (mget db))]
+                  (enumerate-unique-rows m (count fns))))}))
 
 (def ^:dynamic *foreign-key-violations* nil)
 (def ^:dynamic *foreign-key-cascades* nil)
@@ -732,6 +841,15 @@
   (case (count kvec)
     0 (constantly {})
     #(select-keys % kvec)))
+
+(defn- retain-fn
+  "Project rows to the retained columns, preserving row key order."
+  [cols]
+  (let [cset (if (set? cols) cols (set cols))]
+    (fn retain-row [row]
+      (if (map? row)
+        (reduce-kv (fn [m k v] (if (contains? cset k) (assoc m k v) m)) {} row)
+        row))))
 
 (defn- pass [graph _ left]
   {:deps [left]
@@ -1108,7 +1226,10 @@
     {:provide
      (fn [db]
        (when-some [i (iget db)]
-         (get-in i path)))}))
+         (let [v (get-in i path)]
+           (if (unique? index)
+             (index-leaf-rows v)
+             v))))}))
 
 (defn- require-set
   "Certain functions will require that an intermediate relvar is materialized as a set.
@@ -1138,6 +1259,276 @@
                (mapcat (fn [s] (if (vector? s) (extend-form-cols s) [s])))
                selections))))
 
+;; ---------------------------------------------------------------------------
+;; column pruning
+;;
+;; Rows are schema-free maps, so a query pipeline is rewritten backwards from
+;; its consumers to insert internal [:retain cols] projections. The public
+;; relvar value stays the graph key (it aliases the rewritten pipeline), so
+;; materialized/watched query identity is unchanged. Pruning is not pushed
+;; below aggregates: relations are sets of rows, and dropping a column before
+;; an aggregate can collapse rows that the aggregate should count separately.
+
+(def ^:private retain-all :relatum.engine.retain/all)
+
+(defn- all-cols? [c] (= retain-all c))
+
+(defn- cols-union [a b]
+  (cond
+    (all-cols? a) retain-all
+    (all-cols? b) retain-all
+    :else (into (set a) b)))
+
+(defn- expr-cols
+  "Columns an expression reads, or retain-all when it can read the whole row
+  or reaches into an implicit join."
+  [expr]
+  (letfn [(merge-cols [a b]
+            (cond
+              (all-cols? a) retain-all
+              (all-cols? b) retain-all
+              :else (into a b)))
+          (walk [x]
+            (cond
+              (fn? x) retain-all
+              (keyword? x) (if (= :% x) retain-all #{x})
+              (vector? x)
+              (if (empty? x)
+                #{}
+                (let [[f & args] x]
+                  (cond
+                    (identical? f e/sub-select) retain-all
+                    (identical? f e/sub-select-first) retain-all
+                    (identical? f e/env) retain-all
+                    (or (= f :_ ) (= f :relatum.engine/esc)) #{}
+                    (or (= f :?) (= f :relatum.engine/nil-safe)
+                        (= f :!) (= f :relatum.engine/unsafe))
+                    (reduce merge-cols #{} (map walk (rest args)))
+                    (or (= f :and) (= f :or) (= f :not) (= f :if))
+                    (reduce merge-cols #{} (map walk args))
+                    (= f :relatum.engine/get)
+                    (let [[k] args]
+                      (cond
+                        (= :% k) retain-all
+                        (keyword? k) #{k}
+                        :else retain-all))
+                    :else
+                    (reduce merge-cols #{} (map walk args)))))
+              :else #{}))]
+    (if (fn? expr)
+      retain-all
+      (walk expr))))
+
+(defn- expr-cols-union [exprs]
+  (reduce (fn [acc ex] (cols-union acc (expr-cols ex))) #{} exprs))
+
+(defn- retain-step? [step]
+  (and (vector? step) (seq step) (= :retain (first step))))
+
+(defn- append-retain [relvar cols]
+  (if (all-cols? cols)
+    relvar
+    (if (and (retain-step? (peek relvar))
+             (= (set (second (peek relvar))) (set cols)))
+      relvar
+      (conj relvar [:retain (vec (sort-by str cols))]))))
+
+(defn- binding-cols [binding]
+  (cond
+    (or (= binding :*) (= binding :relatum.engine/*)) #{}
+    (keyword? binding) #{binding}
+    (coll? binding) (into #{} binding)
+    :else #{}))
+
+(defn- sort-spec-expr [spec]
+  (if (and (sequential? spec) (seq spec)) (first spec) spec))
+
+(declare prune-relvar)
+
+(defn- graph-node? [graph relvar]
+  (some? (get-node graph relvar)))
+
+(defn- prune-relvar [graph relvar required]
+  (if (or (empty? relvar) (not (vector? relvar)))
+    relvar
+    (let [prefix (subvec relvar 0 (dec (count relvar)))
+          step (peek relvar)
+          op (when (vector? step) (first step))]
+      (if-not (and (vector? step) (seq step))
+        relvar
+        (case op
+          :retain
+          (let [cols (set (second step))
+                req (if (all-cols? required) cols (set required))
+                p (if (empty? prefix) prefix (prune-relvar graph prefix req))]
+            (append-retain p req))
+
+          :from
+          (let [[_ target] step
+                target-r (when (and (vector? target) (not (keyword? target)))
+                           (r/to-relvar target))
+                ;; a nested target that is already a graph node (materialized or
+                ;; shared) is kept by reference and only projected after the
+                ;; step; only inline relvars are pruned in place
+                base (if (and (some? target-r)
+                              (not (graph-node? graph target-r)))
+                       [[:from (prune-relvar graph target-r required)]]
+                       [[:from target]])]
+            (if (all-cols? required)
+              base
+              (append-retain base (set required))))
+
+          (:table :const :lookup)
+          (if (all-cols? required)
+            [step]
+            (append-retain [step] (set required)))
+
+          (:where :where*)
+          (if (all-cols? required)
+            (let [p (if (empty? prefix) prefix (prune-relvar graph prefix retain-all))]
+              (conj p step))
+            (let [reads (expr-cols-union (vec (rest step)))
+                  in-req (if (all-cols? reads)
+                           retain-all
+                           (into (set required) reads))
+                  p (if (empty? prefix) prefix (prune-relvar graph prefix in-req))]
+              (append-retain (conj p step) (set required))))
+
+          (:without :without-unsafe)
+          (if (all-cols? required)
+            (let [p (if (empty? prefix) prefix (prune-relvar graph prefix retain-all))]
+              (conj p step))
+            (let [dropped (set (rest step))
+                  req (set required)
+                  in-req (into #{} (remove dropped) req)
+                  p (if (empty? prefix) prefix (prune-relvar graph prefix in-req))]
+              (append-retain (conj p step) req)))
+
+          (:select :select-unsafe)
+          (let [selections (vec (rest step))
+                deps (selection-deps selections)
+                refs (reduce
+                       (fn [acc s]
+                         (cond
+                           (keyword? s) (cols-union acc #{s})
+                           (vector? s) (cols-union acc (expr-cols (second s)))
+                           :else retain-all))
+                       #{}
+                       selections)
+                in-req (if (all-cols? refs) retain-all refs)
+                p (if (empty? prefix) prefix (prune-relvar graph prefix in-req))
+                r (conj p step)]
+            (if (or (all-cols? required)
+                    (= (set deps) (set required)))
+              r
+              (append-retain r (set required))))
+
+          (:extend :extend-unsafe :expand)
+          (let [exts (vec (rest step))
+                new-cols (reduce (fn [s ex] (into s (binding-cols (first ex)))) #{} exts)
+                reads (reduce (fn [acc ex]
+                                (cols-union acc (expr-cols (second ex))))
+                              #{} exts)]
+            (if (all-cols? required)
+              (let [p (if (empty? prefix) prefix (prune-relvar graph prefix retain-all))]
+                (conj p step))
+              (let [req (set required)
+                    in-req (if (all-cols? reads)
+                             retain-all
+                             (cols-union (into #{} (remove new-cols) req) reads))
+                    p (if (empty? prefix) prefix (prune-relvar graph prefix in-req))]
+                (append-retain (conj p step) req))))
+
+          (:join :left-join)
+          (let [pairs0 (vec (partition-all 2 (rest step)))
+                n (count pairs0)
+                prune-right (fn [right-r req]
+                              (if (graph-node? graph right-r)
+                                (append-retain right-r req)
+                                (prune-relvar graph right-r req)))
+                [in-req pairs] (reduce
+                                 (fn [[req acc] i]
+                                   (let [[right clause] (nth pairs0 i)
+                                         right-r (r/to-relvar right)
+                                         lreads (expr-cols-union (keys clause))
+                                         rreads (expr-cols-union (vals clause))]
+                                     (if (all-cols? req)
+                                       (let [rp (prune-right right-r retain-all)]
+                                         [retain-all (conj acc
+                                                           (if (some? clause)
+                                                             [rp clause]
+                                                             [rp]))])
+                                       (let [rreq (if (all-cols? rreads)
+                                                    retain-all
+                                                    (cols-union (set req) rreads))
+                                             lreq (if (all-cols? lreads)
+                                                    retain-all
+                                                    (cols-union (set req) lreads))
+                                             rp (prune-right right-r rreq)]
+                                         [lreq (conj acc
+                                                     (if (some? clause)
+                                                       [rp clause]
+                                                       [rp]))]))))
+                                 [required []]
+                                 (range (dec n) -1 -1))
+                pairs' (mapcat identity (reverse pairs))
+                step' (into [op] pairs')
+                p (if (empty? prefix) prefix (prune-relvar graph prefix in-req))
+                r (conj p step')]
+            (if (all-cols? required)
+              r
+              (append-retain r (set required))))
+
+          :agg
+          ;; relations are sets: projecting away distinguishing columns before
+          ;; a count/sum/... would merge rows the aggregate must see separately
+          (let [p (if (empty? prefix) prefix (prune-relvar graph prefix retain-all))
+                r (conj p step)]
+            (if (all-cols? required)
+              r
+              (append-retain r (set required))))
+
+          :sort
+          (if (all-cols? required)
+            (let [p (if (empty? prefix) prefix (prune-relvar graph prefix retain-all))]
+              (conj p step))
+            (let [sorts (rest step)
+                  reads (expr-cols-union (mapv sort-spec-expr sorts))
+                  in-req (if (all-cols? reads)
+                           retain-all
+                           (into (set required) reads))
+                  p (if (empty? prefix) prefix (prune-relvar graph prefix in-req))]
+              (append-retain (conj p step) (set required))))
+
+          :sort-limit
+          ;; like :agg, limiting is cardinality-sensitive: pruning before the
+          ;; limit can collapse rows and change which rows consume the limit
+          (let [p (if (empty? prefix) prefix (prune-relvar graph prefix retain-all))
+                r (conj p step)]
+            (if (all-cols? required)
+              r
+              (append-retain r (set required))))
+
+          (:qualify :rename :set :hash :btree :unique :check :req :fk
+           :constrain :intersection :union :difference)
+          ;; pass-through/constraint/index boundaries keep their full rows
+          (let [p (if (empty? prefix) prefix (prune-relvar graph prefix retain-all))
+                r (conj p step)]
+            (if (all-cols? required)
+              r
+              (append-retain r (set required))))
+
+          ;; unknown/internal operator: leave this relvar untouched
+          relvar)))))
+
+(defn- retain-anywhere? [x]
+  (cond
+    (retain-step? x) true
+    (vector? x) (boolean (some retain-anywhere? x))
+    :else false))
+
+(def ^:private ^:dynamic *prune-target* nil)
+
 (defn- save-view [graph self index view-fn]
   (let [sid (id self)
         [mget] (mem index)]
@@ -1150,6 +1541,27 @@
                v (when idx (view-fn idx))
                db (assoc-in db [sid :view] v)]
            (forward db inserted deleted))))}))
+
+(defn- save-limited-view [graph self index view-fn]
+  (let [sid (id self)
+        [mget] (mem index)]
+    {:deps [index]
+     :flow
+     (flow
+       index
+       (fn [db inserted deleted forward]
+         (let [idx (mget db)
+               v (when idx (view-fn idx))
+               new-set (set v)
+               old-set (get-in db [sid ::view-set] #{})
+               added (into [] (remove #(contains? old-set %)) new-set)
+               removed (into [] (remove #(contains? new-set %)) old-set)
+               db (-> db
+                      (assoc-in [sid :view] v)
+                      (assoc-in [sid ::view-set] new-set))]
+           (if (and (empty? added) (empty? removed))
+             db
+             (forward db added removed)))))}))
 
 (defn where-plans
   [graph relvar exprs]
@@ -1332,6 +1744,103 @@
                      (first alts) (rest alts))]
     best))
 
+(defn- plan-reason [plan]
+  (case (:type plan)
+    :lookup
+    (let [idx (:index plan)
+          itype (r/head-operator idx)
+          exprs (vec (rest (r/head idx)))]
+      (str "lookup via " (if (keyword? itype) (name itype) (str itype))
+           " index on " (pr-str exprs)))
+    :scan "scan (no maintained index covers a constant predicate)"
+    "plan"))
+
+(defn explain
+  "Read-only query plan explanation. Returns a data map:
+
+    {:query query
+     :where [{:step i
+              :exprs [...]
+              :plan chosen-plan
+              :type :lookup|:scan
+              :index index-relvar|nil
+              :score score
+              :reason \"...\"
+              :predicates [{:expr e :plan ... :type ... :index ... :score ...} ...]
+              :alternatives [{:plan p :type ... :index ... :score ... :chosen bool :reason \"...\"} ...]}
+             ...]
+     :steps [...]}
+
+  Only reads the database's materialized graph; it never materializes or
+  mutates anything. Built directly on where-plans/plan-score/choose-plan."
+  [db query]
+  (let [graph (w/get-graph db)
+        relvar (r/to-relvar query)
+        steps (if (vector? relvar) (vec relvar) [])
+        plans-for (fn [base exprs]
+                    (if (seq base)
+                      (where-plans graph base exprs)
+                      [{:type :scan :relvar base :exprs exprs}]))
+        chosen-entry (fn [base exprs]
+                       (let [plans (plans-for base exprs)
+                             chosen (choose-plan plans)
+                             alts (->> plans
+                                       (sort-by plan-score >)
+                                       (mapv (fn [p]
+                                               {:plan p
+                                                :type (:type p)
+                                                :index (:index p)
+                                                :score (plan-score p)
+                                                :chosen (= p chosen)
+                                                :reason (plan-reason p)})))]
+                         {:plan chosen
+                          :type (:type chosen)
+                          :index (:index chosen)
+                          :score (plan-score chosen)
+                          :reason (plan-reason chosen)
+                          :alternatives alts}))
+        entries
+        (into []
+              (keep
+                (fn [[i step]]
+                  (when (and (vector? step)
+                             (#{:where :where*} (first step)))
+                    (let [exprs (vec (rest step))
+                          base (subvec steps 0 i)
+                          chosen (chosen-entry base exprs)
+                          predicates (mapv
+                                       (fn [expr]
+                                         (let [p (chosen-entry base [expr])]
+                                           (assoc p :expr expr)))
+                                       exprs)]
+                      (merge {:step i
+                              :exprs exprs
+                              :predicates predicates}
+                             chosen)))))
+              (map-indexed vector steps))]
+    {:query query
+     :where entries
+     :steps (mapv (fn [[i step]]
+                    {:step i
+                     :op (when (vector? step) (first step))})
+                  (map-indexed vector steps))}))
+
+(defn explain-str
+  "Human-readable rendering of (explain db query)."
+  [explained]
+  (str/join
+    "\n"
+    (cons (str "query: " (pr-str (:query explained)))
+          (if (seq (:where explained))
+            (for [{:keys [step exprs plan type index score]} (:where explained)]
+              (str "  step " step " "
+                   (if (= type :lookup)
+                     (str "lookup on " (pr-str index))
+                     "scan")
+                   " for " (pr-str exprs)
+                   " (score " score ")"))
+            ["  (no where clauses)"]))))
+
 (defn- hash-index-range-iterable
   "clojure.core/subseq but works on hashmaps, yeah yeah its linear, but if you
   have a map of k to n rows then it can still be faster to scan keys than all rows."
@@ -1365,7 +1874,7 @@
                         lst (= i (dec (count iexprs)))
                         nxt (if lst
                               (if u
-                                #(some-> % vector)
+                                index-leaf-rows
                                 identity)
                               #(some-> % vector))
                         card (count const-exprs)
@@ -1427,6 +1936,292 @@
         plan (choose-plan plans)]
     (compile-plan graph plan)))
 
+;; ---------------------------------------------------------------------------
+;; index-backed count shortcuts
+;;
+;; Count-only aggregates are answered from maintained state: the table set for
+;; an unfiltered whole-table count, index buckets for a grouped count on a
+;; matching maintained index, or the chosen lookup bucket for an equality
+;; filtered count. The shortcut node is stateless: provides read the current
+;; table/index state, and materialized nodes read deltas (and the updated
+;; index/table) to emit old/new count rows. The normal group/row-count path is
+;; used whenever the shape is not exactly a count shortcut.
+
+(defn- count-no-arg? [expr]
+  (let [count-fns #{count 'count `count}]
+    (or (contains? count-fns expr)
+        (and (vector? expr)
+             (= 1 (count expr))
+             (contains? count-fns (first expr))))))
+
+(defn- count-only-binding [aggs]
+  (when (= 1 (count aggs))
+    (let [agg (first aggs)]
+      (when (and (vector? agg) (= 2 (count agg)))
+        (let [[binding expr] agg]
+          (when (and (keyword? binding) (count-no-arg? expr))
+            binding))))))
+
+(defn- table-key-of-relvar [relvar]
+  (when (and (vector? relvar) (= 1 (count relvar)))
+    (let [step (first relvar)
+          op (when (vector? step) (first step))]
+      (case op
+        :from (let [t (second step)]
+                (cond
+                  (keyword? t) t
+                  (and (vector? t) (not (retain-step? t))) (table-key-of-relvar t)
+                  :else nil))
+        :table (second step)
+        nil))))
+
+(defn- count-row [cols ks binding n]
+  (let [m (reduce (fn [m [k v]] (assoc m k v)) {} (map vector cols ks))]
+    (assoc m binding n)))
+
+(defn- leaf-size [v unique?]
+  (cond
+    (nil? v) 0
+    unique? (count (index-leaf-rows v))
+    :else (count v)))
+
+(defn- bucket-rows-count [v depth unique?]
+  (cond
+    (nil? v) 0
+    (zero? depth) (leaf-size v unique?)
+    :else (native/sum-sizes
+            (map (fn [sub] (bucket-rows-count sub (dec depth) unique?))
+                 (vals v)))))
+
+(defn- index-group-entries [m depth unique?]
+  (cond
+    (nil? m) []
+    (= 1 depth)
+    (into []
+          (keep (fn [[k v]]
+                  (let [n (leaf-size v unique?)]
+                    (when (pos? n) [[k] n]))))
+          m)
+    :else
+    (into []
+          (mapcat (fn [[k sub]]
+                    (map (fn [[ks n]] [(into [k] ks) n])
+                         (index-group-entries sub (dec depth) unique?))))
+          m)))
+
+(defn- find-count-group-index [graph base cols]
+  (let [indexes (find-indexes graph base)
+        matching (filter
+                   (fn [idx]
+                     (let [[itype & exprs] (r/head idx)]
+                       (and (#{:hash :btree :unique} itype)
+                            (= (vec cols) (vec exprs))
+                            (some? (get-node graph idx)))))
+                   indexes)
+        rank (fn [idx] (case (r/head-operator idx) :unique 0 :hash 1 :btree 2 3))]
+    (first (sort-by rank matching))))
+
+(defn- where-eq-count-shape [left]
+  (when (and (vector? left) (>= (count left) 2))
+    (let [step (peek left)
+          base (subvec left 0 (dec (count left)))]
+      (when (and (vector? step) (= :where (first step)))
+        (let [exprs (vec (rest step))]
+          (when (= 1 (count exprs))
+            (let [expr (first exprs)
+                  parsed (e/destructure-const-test expr)]
+              (when (and parsed
+                         (= := (:test parsed))
+                         (keyword? (:row parsed)))
+                {:base base
+                 :expr expr
+                 :exprs exprs
+                 :row-expr (:row parsed)
+                 :const (:const parsed)}))))))))
+
+(defn- count-shortcut-info [graph left cols aggs]
+  (when-some [binding (count-only-binding aggs)]
+    (let [cols (vec (distinct cols))
+          table-key (table-key-of-relvar left)
+          weq (where-eq-count-shape left)]
+      (when-not (contains? (set cols) binding)
+        (cond
+          (and (empty? cols) table-key)
+          {:kind :table
+           :table-key table-key
+           :cols []
+           :binding binding}
+
+          (and (empty? cols) weq)
+          (let [plans (where-plans graph (:base weq) (:exprs weq))
+                plan (choose-plan plans)
+                idx (:index plan)
+                idx-head (when idx (r/head idx))
+                [itype & iexprs] idx-head
+                key (:key plan)
+                eqm (when (map? key) (get key :=))
+                [row-expr consts] (when (and (map? eqm) (= 1 (count eqm)))
+                                    (first eqm))
+                const (when (and consts (= 1 (count consts))) (first consts))
+                plan-ok? (and (= :lookup (:type plan))
+                              idx
+                              (#{:hash :btree :unique} itype)
+                              (some? (get-node graph idx))
+                              (seq iexprs)
+                              (= row-expr (:row-expr weq))
+                              (= const (:const weq)))]
+            (when plan-ok?
+              {:kind :where
+               :base (:base weq)
+               :index idx
+               :index-id (get-id graph idx)
+               :index-type itype
+               :index-exprs (vec iexprs)
+               :probe (:row-expr weq)
+               :probe-value (:const weq)
+               :cols []
+               :binding binding}))
+
+          (seq cols)
+          (when table-key
+            (when-some [idx (find-count-group-index graph left cols)]
+              (let [[itype & iexprs] (r/head idx)]
+                {:kind :group
+                 :base left
+                 :index idx
+                 :index-id (get-id graph idx)
+                 :index-type itype
+                 :index-exprs (vec iexprs)
+                 :cols cols
+                 :binding binding})))
+
+          :else nil)))))
+
+(defn- count-shortcut-node [graph info]
+  (let [{:keys [kind index index-id index-type index-exprs cols binding
+                table-key probe probe-value]} info
+        unique? (= :unique index-type)
+        depth (count index-exprs)
+        mem-of (fn [db] (when index-id (get-in db [index-id :mem])))]
+    (if *no-mat*
+      ;; cold query: a pure provide node reading the maintained table/index
+      (let [provide-fn
+            (case kind
+              :table
+              (fn [db]
+                [(count-row [] [] binding (count (get db table-key)))])
+
+              :group
+              (fn [db]
+                (let [mem (mem-of db)]
+                  (if (nil? mem)
+                    []
+                    (mapv (fn [[ks n]] (count-row cols ks binding n))
+                          (index-group-entries mem depth unique?)))))
+
+              :where
+              (fn [db]
+                [(count-row [] [] binding
+                            (if (nil? (mem-of db))
+                              0
+                              (let [mem (mem-of db)]
+                                (bucket-rows-count (get mem probe-value)
+                                                   (dec depth)
+                                                   unique?))))]))]
+        {:deps []
+         :provide provide-fn})
+      ;; materialized query: depend on the table/index node and emit old/new
+      ;; count rows from deltas, with provide for initialization
+      (case kind
+        :table
+        (let [dep (if table-key [[:from table-key]] (first (:base info)))]
+          {:deps [dep]
+           :generation true
+           :provide (fn [db]
+                      [(count-row [] [] binding (count (get db table-key)))])
+           :flow (flow dep
+                       (fn [db inserted deleted forward]
+                         (let [new-count (count (get db table-key))
+                               old-count (- (+ new-count (count (or deleted [])))
+                                            (count (or inserted [])))
+                               old-row (count-row [] [] binding old-count)
+                               new-row (count-row [] [] binding new-count)]
+                           (forward db [new-row] [old-row]))))})
+
+        :group
+        (let [group-key (fn [row] (mapv #(get row %) cols))]
+          {:deps [index]
+           :generation true
+           :provide (fn [db]
+                      (let [mem (mem-of db)]
+                        (if (nil? mem)
+                          []
+                          (mapv (fn [[ks n]] (count-row cols ks binding n))
+                                (index-group-entries mem depth unique?)))))
+           :flow (flow index
+                       (fn [db inserted deleted forward]
+                         (let [ins (vec (or inserted []))
+                               dels (vec (or deleted []))
+                               group-counts (fn [rows]
+                                              (reduce (fn [m row]
+                                                        (let [k (group-key row)]
+                                                          (update m k (fnil inc 0))))
+                                                      {} rows))
+                               ic (group-counts ins)
+                               dc (group-counts dels)
+                               ks (distinct (concat (keys ic) (keys dc)))
+                               mem (mem-of db)
+                               old-rows (u/mutable-list)
+                               new-rows (u/mutable-list)]
+                           (reduce
+                             (fn [_ k]
+                               (let [ins-n (get ic k 0)
+                                     del-n (get dc k 0)
+                                     leaf (when (some? mem) (get-in mem k))
+                                     new-n (leaf-size leaf unique?)
+                                     old-n (- (+ new-n del-n) ins-n)]
+                                 (when (pos? old-n)
+                                   (u/add-to-mutable-list old-rows
+                                                          (count-row cols k binding old-n)))
+                                 (when (pos? new-n)
+                                   (u/add-to-mutable-list new-rows
+                                                          (count-row cols k binding new-n)))))
+                             nil ks)
+                           (forward db
+                                    (u/iterable-mut-list new-rows)
+                                    (u/iterable-mut-list old-rows)))))})
+
+        :where
+        (let [matches? (fn [row] (= probe-value (get row probe)))]
+          {:deps [index]
+           :generation true
+           :provide (fn [db]
+                      (let [mem (mem-of db)
+                            n (if (nil? mem)
+                                0
+                                (bucket-rows-count (get mem probe-value)
+                                                   (dec depth)
+                                                   unique?))]
+                        [(count-row [] [] binding n)]))
+           :flow (flow index
+                       (fn [db inserted deleted forward]
+                         (let [ins (count (filter matches? (or inserted [])))
+                               dels (count (filter matches? (or deleted [])))
+                               mem (mem-of db)
+                               new-n (if (nil? mem)
+                                       0
+                                       (bucket-rows-count (get mem probe-value)
+                                                          (dec depth)
+                                                          unique?))
+                               old-n (- (+ new-n dels) ins)
+                               old-row (count-row [] [] binding old-n)
+                               new-row (count-row [] [] binding new-n)]
+                           (forward db [new-row] [old-row]))))})))))
+
+(defn- try-count-shortcut [graph left cols aggs]
+  (when-some [info (count-shortcut-info graph left cols aggs)]
+    (count-shortcut-node graph info)))
+
 (defn- setop [left head n]
   (let [[_ & relvars] head]
     (cond
@@ -1468,6 +2263,10 @@
         :without
         (let [[_ & cols] head]
           (conj left [transform (without-fn cols)]))
+
+        :retain
+        (let [[_ cols] head]
+          (conj left [transform (retain-fn cols)]))
 
         :without-unsafe
         (let [[_ & cols] head]
@@ -1591,7 +2390,9 @@
 
         :agg
         (let [[_ cols & aggs] head]
-          (conj left [agg cols aggs]))
+          (if-some [node (try-count-shortcut graph left cols aggs)]
+            node
+            (conj left [agg cols aggs])))
 
         :qualify
         (let [[_ namespace] head]
@@ -1613,7 +2414,7 @@
         :sort-limit
         (let [[_ n & sorts] head
               [btree view-fn] (find-sort-btree graph left sorts)]
-          (conj btree [save-view (comp #(take n %) view-fn)]))
+          (conj btree [save-limited-view (comp #(take n %) view-fn)]))
 
         (u/raise "Unknown dataflow operator, check for typos.")))))
 
@@ -1694,7 +2495,18 @@
     (contains? graph (*ids* relvar)) graph
     :else
     (let [nid (id relvar)
-          {:keys [deps table] :as node} (to-dataflow graph relvar)
+          pruned (if (and (not *no-mat*)
+                          (= relvar *prune-target*)
+                          (not (retain-anywhere? relvar)))
+                   (prune-relvar graph relvar retain-all)
+                   relvar)
+          {:keys [deps table] :as node}
+          (if (= pruned relvar)
+            (to-dataflow graph relvar)
+            ;; keep the user's relvar as the graph node (so watch/mat/q keep
+            ;; referring to it) and let it pass through the pruned pipeline
+            {:deps [pruned]
+             :flow (flow pruned flow-pass)})
           graph (assoc graph nid (assoc node :relvar relvar))
           graph (if table (update graph ::tables assoc table nid) graph)
           graph (reduce add-to-graph* graph deps)
@@ -1751,10 +2563,28 @@
       (set! *tracking* ntracking)))
   nil)
 
+(def ^:private ^:dynamic *work* nil)
+
+(defn- record-work! [id inserted deleted]
+  (when-some [w *work*]
+    (let [n-in (long (if (nil? inserted) 0 (count inserted)))
+          n-del (long (if (nil? deleted) 0 (count deleted)))]
+      (vswap! w update id
+              (fn [m]
+                (let [{:keys [added deleted calls] :or {added 0 deleted 0 calls 0}} m]
+                  {:added (+ added n-in)
+                   :deleted (+ deleted n-del)
+                   :calls (inc calls)}))))))
+
 (defn- tracked-flow [id f]
   (fn tracking-flow [db inserted deleted]
-    (track id inserted deleted)
-    (f db inserted deleted)))
+    (record-work! id inserted deleted)
+    (let [[inserted deleted] (normalize-delta inserted deleted)]
+      (if (and (nil? inserted) (nil? deleted))
+        db
+        (do
+          (track id inserted deleted)
+          (f db inserted deleted))))))
 
 (defn link
   [graph table-key]
@@ -1798,17 +2628,18 @@
         provided (volatile! #{})]
     (letfn [(id [relvar] (get-id graph relvar))
             (forward-fn [graph dep dependents]
-              (case (count dependents)
-                0 flow-noop
-                1 (get (:init (graph (first dependents))) dep)
-                (let [fns (mapv (comp #(get % dep) :init graph) dependents)]
-                  (fn flow-fan-out [db inserted deleted]
-                    (let [inserted (u/realise-coll inserted)
-                          deleted (u/realise-coll deleted)]
-                      (reduce
-                        (fn flow-step [db f] (f db inserted deleted))
-                        db
-                        fns))))))
+              (normalize-forward
+                (case (count dependents)
+                  0 flow-noop
+                  1 (get (:init (graph (first dependents))) dep)
+                  (let [fns (mapv (comp #(get % dep) :init graph) dependents)]
+                    (fn flow-fan-out [db inserted deleted]
+                      (let [inserted (u/realise-coll inserted)
+                            deleted (u/realise-coll deleted)]
+                        (reduce
+                          (fn flow-step [db f] (f db inserted deleted))
+                          db
+                          fns)))))))
             (dirty? [graph id]
               (let [generation (:generation (graph id))]
                 (cond
@@ -1881,13 +2712,18 @@
                               s (:results node)
                               rs (:result-set node)]
                           (if s
-                            (let [s (transient @rs)
-                                  s (reduce disj! s deleted)
-                                  s (reduce conj! s inserted)
-                                  s (persistent! s)]
-                              (update db left-id assoc
-                                      :results s
-                                      :result-set (delay s)))
+                            (if (and (delta-empty? inserted) (delta-empty? deleted))
+                              db
+                              (let [old-set @rs
+                                    ns (persistent!
+                                        (reduce conj!
+                                                (reduce disj! (transient old-set) (or deleted []))
+                                                (or inserted [])))]
+                                (if (= ns old-set)
+                                  db
+                                  (update db left-id assoc
+                                          :results ns
+                                          :result-set (delay ns)))))
                             (let [inserted (if is-query inserted (u/realise-coll inserted))]
                               (update db left-id assoc
                                       :results inserted,
@@ -1917,7 +2753,8 @@
      (keyword? relvar) db
      (contains? (::materialized (gg db)) relvar) db
      :else
-     (binding [*no-mat* (:query opts false)]
+     (binding [*no-mat* (:query opts false)
+               *prune-target* relvar]
        (let [db (create-graph-if-missing db)
              graph (gg db)
              graph (inc-generation graph)
@@ -1961,21 +2798,58 @@
   [db query]
   (seq (qraw db query)))
 
+(defn- net-table-change
+  "Returns [new-set net-inserts net-deletes]. Relations are sets, so the net
+  change is simply the difference between the new and old sets: a row deleted
+  and reinserted unchanged cancels."
+  [data inserts deletes]
+  (let [old-set (cond
+                  (nil? data) #{}
+                  (set? data) data
+                  :else (set data))
+        ins (when inserts
+              (if (vector? inserts) inserts (vec inserts)))
+        dels (when deletes
+               (if (vector? deletes) deletes (vec deletes)))
+        drows (when dels
+                (into [] (filter old-set) dels))
+        after-del (if (seq drows) (reduce disj old-set drows) old-set)
+        new-set (if ins (into after-del ins) after-del)
+        net-adds (if ins
+                   (into [] (comp (filter #(not (contains? old-set %)))
+                                  (filter #(contains? new-set %))
+                                  (distinct))
+                         ins)
+                   [])
+        net-dels (if (seq drows)
+                   (into [] (comp (filter #(not (contains? new-set %)))
+                                  (distinct))
+                         drows)
+                   [])]
+    [new-set net-adds net-dels]))
+
+(def ^:private ^:dynamic *tx-touched* nil)
+
+(defn- touch-table! [table-key]
+  (when *tx-touched*
+    (vswap! *tx-touched* update table-key (fnil inc 0))))
+
 (defn change-table [db table-key inserts deletes]
   (let [graph (gg db)
         table-id (-> graph ::tables (get table-key))
         {:keys [linked
-                relvar]} (graph table-id)]
+                relvar]} (when table-id (graph table-id))
+        [ndata nrows drows] (net-table-change (graph table-key) inserts deletes)]
     (cond
+      (and (empty? nrows) (empty? drows)
+           (contains? graph table-key))
+      db
+
       linked
-      (let [data (graph table-key)
-            drows (when deletes (if data (into [] (filter data) deletes) (set deletes)))
-            ndata (if drows (reduce disj data drows) data)
-            nrows (if ndata (into [] (remove ndata) inserts) (set inserts))
-            ndata (if ndata (into ndata nrows) nrows)
-            graph (assoc graph table-key ndata)
+      (let [graph (assoc graph table-key ndata)
             db (assoc db table-key ndata)
             graph (linked graph nrows drows)]
+        (touch-table! table-key)
         (sg db graph))
 
       relvar
@@ -1983,12 +2857,9 @@
         (change-table (sg db graph) table-key inserts deletes))
 
       :else
-      (let [data (graph table-key)
-            drows (when deletes (if data (into [] (filter data) deletes) (set deletes)))
-            ndata (if drows (reduce disj data drows) data)
-            ndata (if ndata (into ndata inserts) (set inserts))
-            graph (assoc graph table-key ndata)
+      (let [graph (assoc graph table-key ndata)
             db (assoc db table-key ndata)]
+        (touch-table! table-key)
         (sg db graph)))))
 
 (defn watch [db relvar]
@@ -2074,13 +2945,14 @@
                   (fn [m2 row]
                     (let [pth (path row)
                           self-collision (m2 pth)
-                          old-row (seek pth)
+                          old-raw (seek pth)
+                          old-rows (index-leaf-rows old-raw)
+                          old-row (first old-rows)
                           new-row (if old-row (f old-row row) row)]
                       (when (and self-collision (not= self-collision row))
                         (vswap! drop-self conj self-collision))
-                      (cond
-                        (nil? old-row) nil
-                        :else (vswap! drop-old conj old-row))
+                      (when (seq old-rows)
+                        (vswap! drop-old into old-rows))
                       (when-not (identical? row new-row)
                         (vswap! replacement assoc row new-row))
                       (assoc m2 pth row)))
@@ -2139,11 +3011,34 @@
       (cascade db)
       db)))
 
+(defn- db-map [db]
+  (if (w/db? db) (w/unwrap db) db))
+
+(defn- validate-unique! [db]
+  (let [graph (gg db)]
+    (doseq [[_ {:keys [node-id relvar exprs old-row new-row path]}] *unique-violations*]
+      (let [cur (get-in graph (into [node-id :mem] path))
+            rows (seq (index-leaf-rows cur))]
+        (when (> (count rows) 1)
+          (let [rowset (set rows)
+                o (if (and old-row (contains? rowset old-row)) old-row (first rows))
+                n (if (and new-row (contains? rowset new-row) (not= new-row o))
+                    new-row
+                    (first (remove #(= % o) rows)))]
+            (u/raise (ukey-error relvar exprs)
+                     {:relatum.engine/error :unique-key-violation
+                      :relvar relvar
+                      :old-row o
+                      :new-row n})))))))
+
 (defn transact [db tx-coll]
   (binding [*foreign-key-cascades* {}
             *foreign-key-violations* {}
-            *check-violations* {}]
-    (let [db (create-graph-if-missing db)
+            *check-violations* {}
+            *unique-violations* {}
+            *tx-touched* (volatile! {})]
+    (let [db0 db
+          db (create-graph-if-missing db)
           db (reduce transact* db tx-coll)
           db (cascade db)]
 
@@ -2164,10 +3059,72 @@
             (u/raise (error row) {:relatum.engine/error :check-violation
                                   :relvar relvar, :check check, :rows rows}))))
 
-      db)))
+      (validate-unique! db)
+
+      (let [orig-map (db-map db0)
+            final-map (db-map db)
+            db0-db? (w/db? db0)
+            graph-ok? (or (not db0-db?)
+                          (let [g (gg db0)]
+                            (every? (fn [[k v]] (= (get g k) v)) orig-map)))
+            touched @*tx-touched*
+            val-eq (if db0-db? = (fn [a b] (= (set a) (set b))))
+            mutations (reduce + 0 (vals touched))
+            changed? (cond
+                       (not graph-ok?) true
+                       (and (= 1 mutations)
+                            db0-db?
+                            (seq touched)) true
+                       :else
+                       (boolean
+                         (some (fn [k]
+                                 (if (and (contains? orig-map k)
+                                          (contains? final-map k))
+                                   (not (val-eq (get orig-map k) (get final-map k)))
+                                   (not= (contains? orig-map k)
+                                         (contains? final-map k))))
+                               (keys touched))))]
+        (if changed? db db0)))))
 
 (defn- to-table-key-if-table [relvar]
   (if (r/table-relvar? relvar) (to-table-key relvar) relvar))
+
+(defn- work-stage [relvar]
+  (let [op (when relvar (r/head-operator relvar))]
+    (cond
+      (keyword? op) op
+      (fn? op) :node
+      :else :other)))
+
+(defn- work-report [work graph]
+  (let [entries (mapv
+                  (fn [[id stats]]
+                    (let [rv (:relvar (get graph id))
+                          k (if (some? rv) (to-table-key-if-table rv) id)
+                          op (work-stage rv)]
+                      [k op stats]))
+                  @work)
+        add-stats (fn [a b]
+                    {:added (+ (:added a 0) (:added b 0))
+                     :deleted (+ (:deleted a 0) (:deleted b 0))
+                     :calls (+ (:calls a 0) (:calls b 0))})
+        stages (reduce (fn [m [k op stats]]
+                         (update m op (fn [cur] (add-stats (or cur {:added 0 :deleted 0 :calls 0}) stats))))
+                       {}
+                       entries)
+        nodes (reduce (fn [m [k _op stats]]
+                        (update m k (fn [cur]
+                                      (if (some? cur)
+                                        (add-stats cur stats)
+                                        stats))))
+                      {}
+                      entries)
+        total {:added (native/sum-sizes (map (fn [[_ _ stats]] (:added stats 0)) entries))
+               :deleted (native/sum-sizes (map (fn [[_ _ stats]] (:deleted stats 0)) entries))
+               :calls (native/sum-sizes (map (fn [[_ _ stats]] (:calls stats 0)) entries))}]
+    {:nodes nodes
+     :stages stages
+     :total total}))
 
 (defn track-transact
   "Like transact, but instead of returning you a database, returns a map of
@@ -2175,19 +3132,33 @@
     :db the result of (apply transact db tx)
     :changes a map of {relvar {:added [row1, row2 ...], :deleted [row1, row2, ..]}, ..}
 
-  The :changes allow you to react to additions/removals from derived relvars, and build reactive systems."
-  [db tx-coll]
-  (binding [*tracking* (zipmap (::watched (gg db)) (repeat #{}))]
-    (let [db (create-graph-if-missing db)
-          ost db
-          ograph (gg ost)
-          db (transact db tx-coll)
-          graph (gg db)
-          changes (for [[id {:keys [adds dels]}] *tracking*
-                        :let [{:keys [result-set, relvar] :or {result-set (delay #{})}} (graph id)
-                              {oresults :result-set, :or {oresults (delay #{})}} (ograph id)]]
-                    [(to-table-key-if-table relvar)
-                     {:added (filterv @result-set (u/iterable-mut-list adds))
-                      :deleted (filterv (every-pred (complement @result-set) @oresults) (u/iterable-mut-list dels))}])]
-      {:db db
-       :changes (into {} changes)})))
+  opts may carry {:work true}; then the result also has
+
+    :work {:nodes {node-key {:added n :deleted n :calls n}, ...}
+           :stages {operator {:added n :deleted n :calls n}, ...}
+           :total {:added n :deleted n :calls n}}
+
+  Counting is skipped entirely unless opted in. The :changes allow you to react
+  to additions/removals from derived relvars, and build reactive systems."
+  ([db tx-coll] (track-transact db tx-coll nil))
+  ([db tx-coll opts]
+   (binding [*tracking* (zipmap (::watched (gg db)) (repeat #{}))
+             *work* (when (:work opts) (volatile! {}))]
+     (let [db (create-graph-if-missing db)
+           ost db
+           ograph (gg ost)
+           db (transact db tx-coll)
+           graph (gg db)
+           changes (for [[id {:keys [adds dels]}] *tracking*
+                         :let [{:keys [result-set, relvar] :or {result-set (delay #{})}} (graph id)
+                               {oresults :result-set, :or {oresults (delay #{})}} (ograph id)]]
+                     [(to-table-key-if-table relvar)
+                      {:added (filterv (every-pred @result-set (complement @oresults))
+                                       (distinct (u/iterable-mut-list adds)))
+                       :deleted (filterv (every-pred (complement @result-set) @oresults)
+                                         (distinct (u/iterable-mut-list dels)))}])
+           result {:db db
+                   :changes (into {} changes)}]
+       (if (:work opts)
+         (assoc result :work (work-report *work* graph))
+         result)))))
