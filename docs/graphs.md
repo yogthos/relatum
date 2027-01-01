@@ -50,6 +50,7 @@ queries about that snapshot forever. Rebuild after a transact.
 (g/degree gr :a)       ;; out-degree
 (g/in-degree gr :a)    ;; in-degree
 (g/neighbors gr :a)    ;; ([target weight] ...) along out-edges
+(g/has-edge? gr :a :b) ;; O(log deg) binary search over sorted CSR adjacency
 ```
 
 ## Traversing
@@ -95,18 +96,28 @@ default to 1.0. Dijkstra runs over the weights:
 ;; => {:path [:a :b :c], :distance 2.0}
 ```
 
-## PageRank and components
+## PageRank, components, and analytics
 
 ```clojure
-(g/pagerank gr :iters 30)          ;; {:node n :rank r}, ranks sum to ~1
-(g/page-rank gr 30 0.85)           ;; positional form
-(g/connected-components gr)        ;; {:node n :component rep}
+(g/pagerank gr :iters 30 :tol 1e-6) ;; {:node n :rank r}, ranks sum to ~1
+(g/page-rank gr 30 0.85)            ;; positional form
+(g/connected-components gr)         ;; {:node n :component rep}
+(g/topsort gr)                      ;; {:node n :order i} topological order (throws :graph-cycle on cycles)
+(g/louvain gr)                      ;; {:node n :community id} modularity communities
+(g/clustering-coefficient gr)       ;; {:node n :coefficient c} in [0, 1]
+(g/betweenness gr :sample 64)       ;; {:node n :betweenness b} Brandes centrality
+(g/closeness gr :sample 64)         ;; {:node n :closeness c} harmonic/closeness centrality
+(g/mst gr)                          ;; Kruskal minimum spanning forest edge maps
+(g/triangle-count gr)               ;; exact undirected triangle count (LFTJ)
+(g/triangles gr)                    ;; sequence of [u v w] triangle triples
 ```
 
-PageRank runs its power-iteration loop in a `jolt.native` region directly over
-the CSR arrays. `connected-components` treats edges as undirected (it
-propagates labels over both forward and reverse adjacency) and reports each
-component by its lowest-id member, decoded to its node value.
+CSR construction, traversals (`bfs`, `dfs`, `dijkstra`, `shortest-path`),
+`has-edge?`, PageRank, connected components, and the community/centrality/MST/
+triangle kernels all run in `jolt.native` regions directly over the flat CSR
+arrays. Reverse CSR adjacency is built lazily on first demand. `connected-components`
+treats edges as undirected (native BFS flood fill) and reports each component by
+its lowest-id member, decoded to its node value.
 
 ## Transacting results back
 

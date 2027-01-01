@@ -294,3 +294,153 @@
     (is (= 3 (g/n-edges gr)))
     (is (= 3 (g/degree gr 0)))
     (is (= 2 (g/in-degree gr 1)))))
+
+;; ── sorted CSR, has-edge?, PageRank tol, zero-weight Dijkstra ──────────
+
+(deftest has-edge-and-high-degree-hub-sorting
+  ;; Degree > 32 triggers the in-place heapsort branch in sort-slice-long!
+  (let [edges (for [i (range 60 0 -1)] {:src 0 :dst i :weight (double i)})
+        gr (g/graph edges)]
+    (is (g/has-edge? gr 0 1))
+    (is (g/has-edge? gr 0 30))
+    (is (g/has-edge? gr 0 60))
+    (is (not (g/has-edge? gr 1 0)))
+    (is (not (g/has-edge? gr 0 99)))
+    (is (not (g/has-edge? gr :nope 0)))
+    (is (= (range 1 61) (map first (g/neighbors gr 0)))
+        "adjacency list sorted ascending with weights aligned")
+    (is (= (map double (range 1 61)) (map second (g/neighbors gr 0))))))
+
+(deftest pagerank-odd-iters-and-tolerance
+  (let [gr (g/graph [{:src 0 :dst 1} {:src 1 :dst 2} {:src 2 :dst 0}
+                     {:src 0 :dst 2} {:src 1 :dst 0}])
+        r-odd (g/pagerank gr :iters 21)
+        r-tol (g/pagerank gr :iters 200 :tol 1e-9)]
+    (is (< 0.99 (transduce (map :rank) + 0.0 r-odd) 1.01))
+    (is (< 0.99 (transduce (map :rank) + 0.0 r-tol) 1.01))
+    (doseq [[a b] (map vector r-odd r-tol)]
+      (is (< (Math/abs (- (:rank a) (:rank b))) 1e-4)))))
+
+(deftest dijkstra-zero-weight-cycle-and-parallel-edges
+  (let [gr (g/graph [{:src 0 :dst 1 :weight 0.0}
+                     {:src 1 :dst 0 :weight 0.0}
+                     {:src 0 :dst 2 :weight 10.0}
+                     {:src 0 :dst 2 :weight 2.5}
+                     {:src 1 :dst 2 :weight 1.5}])
+        d (into {} (map (juxt :node :distance)) (g/dijkstra gr 0))]
+    (is (= 0.0 (d 0)))
+    (is (= 0.0 (d 1)))
+    (is (= 1.5 (d 2)))
+    (is (= {:path [0 1 2] :distance 1.5} (g/shortest-path gr 0 2)))))
+
+;; ── topsort ────────────────────────────────────────────────────────────
+
+(deftest topsort-orders-dag-and-rejects-cycles
+  (let [dag (g/graph [{:src :a :dst :b} {:src :a :dst :c}
+                      {:src :b :dst :d} {:src :c :dst :d}])
+        res (g/topsort dag)
+        pos (into {} (map (juxt :node :order)) res)]
+    (is (= 4 (count res)))
+    (is (< (pos :a) (pos :b)))
+    (is (< (pos :a) (pos :c)))
+    (is (< (pos :b) (pos :d)))
+    (is (< (pos :c) (pos :d))))
+  (is (= [] (g/topsort (g/graph []))))
+  (let [cyc (g/graph [{:src 0 :dst 1} {:src 1 :dst 2} {:src 2 :dst 0}])
+        err (try (g/topsort cyc) nil (catch Throwable t (ex-data t)))]
+    (is (= :graph-cycle (:relatum/error err)))
+    (is (= 3 (:remaining err)))))
+
+;; ── louvain ────────────────────────────────────────────────────────────
+
+(deftest louvain-separates-two-cliques
+  (let [c1 (for [i (range 4) j (range (inc i) 4)] {:src i :dst j})
+        c2 (for [i (range 4 8) j (range (inc i) 8)] {:src i :dst j})
+        gr (g/graph (concat c1 c2 [{:src 3 :dst 4}]))
+        comms (into {} (map (juxt :node :community)) (g/louvain gr))]
+    (is (= 8 (count comms)))
+    (is (= (comms 0) (comms 1) (comms 2) (comms 3)))
+    (is (= (comms 4) (comms 5) (comms 6) (comms 7)))
+    (is (not= (comms 0) (comms 4)))))
+
+;; ── clustering coefficient ─────────────────────────────────────────────
+
+(deftest clustering-coefficient-exact
+  (testing "triangle has coefficient 1.0 whether edges are one-way or two-way"
+    (let [one-way (g/graph [{:src 0 :dst 1} {:src 1 :dst 2} {:src 0 :dst 2}])
+          two-way (g/graph [{:src 0 :dst 1} {:src 1 :dst 0}
+                            {:src 1 :dst 2} {:src 2 :dst 1}
+                            {:src 0 :dst 2} {:src 2 :dst 0}
+                            {:src 0 :dst 0}])]
+      (is (every? #(= 1.0 (:coefficient %)) (g/clustering-coefficient one-way)))
+      (is (every? #(= 1.0 (:coefficient %)) (g/clustering-coefficient two-way)))))
+  (testing "star center has 0.0"
+    (let [star (g/graph [{:src :hub :dst :a} {:src :hub :dst :b} {:src :hub :dst :c}])
+          m (into {} (map (juxt :node :coefficient)) (g/clustering-coefficient star))]
+      (is (= 0.0 (m :hub)))
+      (is (= 0.0 (m :a))))))
+
+;; ── betweenness & closeness ────────────────────────────────────────────
+
+(deftest betweenness-path-graph-exact
+  ;; 0 - 1 - 2 - 3 - 4: exact undirected betweenness = [0, 3, 4, 3, 0]
+  (let [gr (g/graph [{:src 0 :dst 1} {:src 1 :dst 2} {:src 2 :dst 3} {:src 3 :dst 4}])
+        m (into {} (map (juxt :node :centrality)) (g/betweenness gr))]
+    (is (= 0.0 (m 0)))
+    (is (= 3.0 (m 1)))
+    (is (= 4.0 (m 2)))
+    (is (= 3.0 (m 3)))
+    (is (= 0.0 (m 4))))
+  (let [gr (g/graph [{:src 0 :dst 1} {:src 1 :dst 2} {:src 2 :dst 3} {:src 3 :dst 4}])
+        s (g/betweenness gr :sample 2)]
+    (is (= 5 (count s)))
+    (is (every? #(>= (:centrality %) 0.0) s))))
+
+(deftest closeness-star-graph-exact
+  ;; Star with center 0 and 4 leaves: center dist sum = 4 (4/4 = 1.0);
+  ;; each leaf has dist 1 to center + 2 to 3 other leaves = 7 (4/7).
+  (let [gr (g/graph [{:src 0 :dst 1} {:src 0 :dst 2} {:src 0 :dst 3} {:src 0 :dst 4}])
+        m (into {} (map (juxt :node :centrality)) (g/closeness gr))]
+    (is (= 1.0 (m 0)))
+    (is (< (Math/abs (- (/ 4.0 7.0) (m 1))) 1e-12))))
+
+;; ── MST (Kruskal) ──────────────────────────────────────────────────────
+
+(deftest mst-finds-minimum-spanning-tree-and-forest
+  (let [gr (g/graph [{:src :a :dst :b :weight 1.0}
+                     {:src :b :dst :c :weight 2.0}
+                     {:src :a :dst :c :weight 5.0}
+                     {:src :c :dst :d :weight 1.5}
+                     {:src :b :dst :d :weight 4.0}
+                     {:src :a :dst :a :weight 0.1}])
+        tree (g/mst gr)]
+    (is (= 3 (count tree)))
+    (is (= 4.5 (reduce + 0.0 (map :weight tree))))
+    (is (= [1.0 1.5 2.0] (mapv :weight tree))))
+  (testing "disconnected graph returns spanning forest"
+    (let [gr (g/graph [{:src 0 :dst 1 :weight 2.0}
+                       {:src 2 :dst 3 :weight 3.0}])
+          forest (g/mst gr)]
+      (is (= 2 (count forest)))
+      (is (= 5.0 (reduce + 0.0 (map :weight forest)))))))
+
+;; ── Triangles (LFTJ) ───────────────────────────────────────────────────
+
+(deftest triangles-lftj-cliques-bipartite-and-dedup
+  (testing "K4 has 4 triangles; K5 has 10"
+    (let [k4 (g/graph (for [i (range 4) j (range (inc i) 4)] {:src i :dst j}))
+          k5 (g/graph (for [i (range 5) j (range (inc i) 5)] {:src i :dst j}))]
+      (is (= 4 (g/triangle-count k4)))
+      (is (= #{{:a 0 :b 1 :c 2} {:a 0 :b 1 :c 3} {:a 0 :b 2 :c 3} {:a 1 :b 2 :c 3}}
+             (set (g/triangles k4))))
+      (is (= 10 (g/triangle-count k5)))
+      (is (= 10 (count (g/triangles k5))))))
+  (testing "parallel, bidirectional, and self-loop edges do not double count"
+    (let [gr (g/graph [{:src :x :dst :y} {:src :y :dst :x} {:src :x :dst :y}
+                       {:src :y :dst :z} {:src :z :dst :x} {:src :x :dst :x}])]
+      (is (= 1 (g/triangle-count gr)))
+      (is (= [{:a :x :b :y :c :z}] (g/triangles gr)))))
+  (testing "bipartite graph has 0 triangles"
+    (let [bip (g/graph (for [i (range 5) j (range 5 10)] {:src i :dst j}))]
+      (is (= 0 (g/triangle-count bip)))
+      (is (= [] (g/triangles bip))))))

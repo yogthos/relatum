@@ -145,10 +145,39 @@ graph weighted; edges without one default to weight 1.0.
 ;; => ({:node :a, :component :a} {:node :b, :component :a} {:node :c, :component :a})
 ```
 
-Layout is CSR (compressed sparse row): forward and reverse adjacency in
-flat long arrays, so a build is O(V+E), every algorithm is a tight loop
-over primitive arrays, and PageRank runs in a `jolt.native` region. See
-[docs/graphs.md](docs/graphs.md).
+Layout is sorted CSR (compressed sparse row) in flat long arrays with
+lazy reverse adjacency: builds are O(V+E), `has-edge?` runs O(log deg)
+binary search, and `bfs`, `dfs`, `dijkstra`, `shortest-path`, `pagerank`,
+`connected-components`, `topsort`, `louvain`, `clustering-coefficient`,
+`betweenness`, `closeness`, `mst`, and LFTJ `triangle-count`/`triangles`
+all execute in `jolt.native` regions. See [docs/graphs.md](docs/graphs.md).
+
+## Columnar analytics
+
+For analytical scans, aggregations, group-bys, Top-K, or large equi-joins over
+immutable Relatum tables, `relatum.columnar` provides an opt-in cached columnar
+mirror compiled through `jolt.native`:
+
+```clojure
+(require '[relatum.columnar :as col])
+
+(def ct (col/columnize db :person {:sort-by :id}))
+
+;; O(N/1024) whole-table aggregates via 1024-row chunk zone maps
+(col/aggregate ct {:n [:count] :total [:sum :balance] :mx [:max :balance]})
+
+;; three-tier morsel filters, dense/composite group-by, chunk-pruned Top-K, HLL
+(col/filter ct [:and [> :balance 50.0] [not= :name "Linus"]])
+(col/top-k ct 2 :balance :desc)
+(col/count-distinct-approx ct :name)
+```
+
+`columnize` caches mirrors by the immutable table-set's identity (`identical?`),
+so repeated reads hit in O(1) and any transaction invalidates the cache
+automatically. All core kernels are AOT `native`/`defnative` regions (compatible
+with both MIR JIT and static `jolt build`); compound numeric arithmetic filters
+also JIT-fuse via shape-cached `native-fn` when `(jolt.native/jit?)` is true.
+See [docs/columnar.md](docs/columnar.md).
 
 ## Performance
 
@@ -187,17 +216,24 @@ support:
   join reuses — without materializing anything. For watched queries,
   `(rel/track-transact db {:work true} tx...)` reports net deltas processed per
   dataflow node and stage.
-- Don't put a cold query in a hot loop. A query you never materialized is
-  planned again on every call, though cold aggregates evaluate in a single
-  batch pass and count shortcuts read table sets or index buckets directly.
-  Fine for one-offs and exploration. For "rows where this column is
-  that value", `(rc/lookup db :order :cust-id 42)` reads the column's
-  index (foreign keys, keys and unique columns all have one) without
-  planning anything.
-- Give point lookups an index. Through a materialized `[:unique ...]`, a
-  lookup by id is about twice as fast as a linear scan of the table. A
-  plain map lookup is still far cheaper, so when you need that last mile,
-  keep a plain map next to the database.
+- Don't put an unindexed cold query in a hot loop. Cold read-only queries run
+  through an algebraic optimizer (`[:or [= :col v1] [= :col v2]]` rewrites to
+  indexed `contains?`, predicates push below `:select`/`:extend`/`:without`/
+  `:rename`/grouped `:agg`/`:join`, redundant `:sort` before `:agg` drops,
+  total filters reorder by selectivity/cost), hoist `try/catch` out of per-row
+  loops, build cold joins on the smaller side, use an O(N log K) bounded heap
+  for `:sort-limit`, and read maintained indexes directly without cloning the
+  dataflow graph. For "rows where this column is that value",
+  `(rc/lookup db :order :cust-id 42)` reads the column's index directly with
+  lowest overhead.
+- Give point lookups an index. Through a materialized `[:unique ...]`, a cold
+  query by id reads the index directly (roughly 25x faster than a linear
+  vector scan at 10k rows); `rc/index` and `rc/lookup` avoid query dispatch
+  entirely.
+- Reach for `relatum.columnar` on bulk analytical workloads. Its cached typed
+  columns, chunk zone maps, morsel filters, dense direct-index group-by,
+  chunk-pruned Top-K, and native open-addressing hash join run orders of
+  magnitude faster than row-map queries at 100k+ rows (`bench/columnar.clj`).
 - `rc/insert` validates the row against the schema, roughly six times the
   cost of a bare engine insert. For bulk loads, `rc/insert-many` and
   `rc/insert-tables` (a map of table to rows) validate every row but write
@@ -258,7 +294,9 @@ type, and exports a table or query back:
 ```
 
 A blank cell takes the column's default, a bad cell rejects with the line it
-came from, and the whole file goes in as one transaction. Details in
+came from, and the whole file goes in as one transaction. Structural CSV
+scanning and `:int`/`:real`/`:bool` cell parsing run over raw `^bytes` in
+`jolt.native` regions without per-cell String allocations. Details in
 [docs/csv.md](docs/csv.md).
 
 ## Immutability
@@ -295,17 +333,20 @@ table later changes an existing database not at all until you extend it with
 `rc/table-constraints`.
 
 Full API documentation, with verified examples, lives in [docs/](docs/):
-tables, types, queries, writing data, constraints, and the architecture. Every
-example there is checked by `jolt docs/verify.clj`.
+tables, types, queries, writing data, CSV, graphs, columnar analytics,
+constraints, and the architecture. Every example there is checked by
+`jolt docs/verify.clj`.
 
 ## Running things
 
 - `jolt -M:test` runs the fast suite. `jolt -M:test --all` adds the 10k-trial
   property tests, which take a long time.
-- `jolt -M:specs` runs the writ spec over `relatum.type`, exiting non-zero if
-  writ's report is not `:ok`.
+- `jolt -M:specs` runs the writ specs over the pure namespaces, exiting
+  non-zero if any report is not `:ok`.
 - `jolt bench/bench.clj` runs the engine against plain data structures at 10k
-  rows, printing per-op timings and the ratios.
+  rows; `bench/bulk.clj`, `bench/graph.clj`, `bench/csv.clj`, and
+  `bench/columnar.clj` benchmark bulk writes, native graphs, CSV parsing, and
+  columnar analytics.
 
 `:specs` is a spec gate, not a proof gate. writ currently proves
 one law symbolically; the rest are property-checked against generated inputs,

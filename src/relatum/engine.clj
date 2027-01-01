@@ -395,12 +395,37 @@
   (case (count exprs)
     0 {:default 0, :combiner (constantly 0) :reducer (constantly 0)}
     1
-    (let [expr (first exprs)
-          f (e/row-fn expr)
-          xf (keep f)]
-      {:default 0
-       :combiner sum-add-fn
-       :reducer #(transduce xf sum-add-fn %)})
+    (let [expr (first exprs)]
+      (if (and (keyword? expr) (not= :% expr))
+        {:default 0
+         :combiner sum-add-fn
+         :reducer (fn [rows]
+                    (reduce (fn [acc row]
+                              (if-some [v (get row expr)]
+                                (+' acc v)
+                                acc))
+                            0
+                            rows))}
+        (let [f-raw (e/row-fn-raw expr)
+              f-safe (e/row-fn expr)]
+          {:default 0
+           :combiner sum-add-fn
+           :reducer (fn [rows]
+                      (try
+                        (reduce (fn [acc row]
+                                  (if-some [v (f-raw row)]
+                                    (+' acc v)
+                                    acc))
+                                0
+                                rows)
+                        (catch Throwable e
+                          (reduce (fn [acc row]
+                                    (if-some [v (f-safe row)]
+                                      (+' acc v)
+                                      acc))
+                                  0
+                                  rows)
+                          (throw e))))})))
     (let [fns (map e/row-fn exprs)
           nums (apply juxt fns)
           xf (comp (mapcat nums) (remove nil?))]

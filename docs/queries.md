@@ -186,7 +186,17 @@ anything. `rc/explain-str` renders the returned map for reading:
 It reports whether the query is already `:materialized`, whether each `:where`
 clause hits a maintained index (`:lookup`) or scans (`:scan`), any
 `:count-shortcut` on `:agg`, and which indexes `:join`/`:left-join` steps
-reuse.
+reuse. Homogeneous disjunctions like `[:or [= :dept "eng"] [= :dept "ops"]]`
+normalize to `[contains? #{"eng" "ops"} :dept]`, so `explain` and cold queries
+plan them as index `:lookup`s.
+
+Cold read-only queries also apply safe algebraic rewrites before execution:
+pushing eligible `:where` predicates below `:select`, `:extend`, `:without`,
+`:rename`, grouped `:agg` (HAVING on grouping columns), and `:join` /
+`:left-join`; dropping redundant `:sort` before `:agg`; reordering total
+predicates by selectivity and evaluation cost; building cold inner joins on
+the smaller side; using an O(N log K) bounded heap for `:sort-limit`; and
+reading maintained indexes directly when synced with the database map.
 
 ## Trying a change without committing
 

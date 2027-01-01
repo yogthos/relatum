@@ -83,3 +83,7 @@ one is doubled. Lines end in LF or CRLF; blank lines are skipped.
 An unquoted empty cell parses as nil and a quoted one as `""`, so a missing
 value and an empty string stay distinct, and `write` keeps them so. Every
 function takes `:separator` for files split on something other than a comma.
+For ASCII separators (the default `,`), structural scanning and schema-typed
+`:int`, `:real`, and `:bool` parsing run over `^bytes` in `jolt.native`
+regions to avoid per-cell String allocation; non-ASCII separators fall back to
+the character parser automatically.

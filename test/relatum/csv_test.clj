@@ -145,3 +145,26 @@
   (let [db (csv/insert (rc/create-db) :csv-person "id,name\n1,Ada\n2,Grace\n")]
     (is (= "name\nAda\nGrace\n"
            (csv/export db [[:from :csv-person] [:select :name]] {:columns [:name] :sort [:name]})))))
+
+(deftest native-csv-edge-cases
+  (testing "UTF-8 multibyte text, leading/trailing spaces, scientific floats, 19-digit ints, bool variants"
+    (let [text (str "id,name,balance,active\n"
+                    "\n"
+                    "  +00042 ,\"René, café\", 1.5e2 , YES \n"
+                    "-7,\"say \"\"hi\"\"\",-0.0025,no\n"
+                    "9223372036854775807,\"\",0.0,TRUE\n"
+                    "-9223372036854775808,日本語,3.141592653589793,0\n")
+          rows (csv/read-rows :csv-person text)]
+      (is (= 4 (count rows)))
+      (is (= {:id 42 :name "René, café" :balance 150.0 :active true} (nth rows 0)))
+      (is (= {:id -7 :name "say \"hi\"" :balance -0.0025 :active false} (nth rows 1)))
+      (is (= {:id 9223372036854775807 :name "" :balance 0.0 :active true} (nth rows 2)))
+      (is (= {:id -9223372036854775808 :name "日本語" :balance 3.141592653589793 :active false} (nth rows 3)))))
+  (testing "blank lines keep accurate 1-based line numbers in error reports"
+    (let [d (err #(csv/read-rows :csv-person "id,name\n\n1,Ada\n\nbad,Bob\n"))]
+      (is (= :unreadable (:relatum/error d)))
+      (is (= 5 (:line d)))))
+  (testing "unterminated quote after newline reports starting quote line"
+    (let [d (err #(csv/parse "a,b\n1,\"multi\nline\nunclosed"))]
+      (is (= :csv-unterminated-quote (:relatum/error d)))
+      (is (= 2 (:line d))))))

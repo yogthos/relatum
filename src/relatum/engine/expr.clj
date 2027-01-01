@@ -12,41 +12,118 @@
     (set! *env-deps* (conj *env-deps* k))
     (u/raise "Can only use ::rel/env in :extend/:select/:expand statements.")))
 
-(declare row-fn)
+(declare row-fn*)
 
-(defn- expr-mut-reduction [expr]
-  (let [xfn (row-fn expr)]
+(defn call-expr? [expr]
+  (vector? expr))
+
+(defn operator [expr]
+  (when (call-expr? expr) (nth expr 0)))
+
+(defn const-expr?
+  [expr]
+  (cond
+    (vector? expr) (contains? #{:_ :relatum.engine/esc} (operator expr))
+    (keyword? expr) false
+    (fn? expr) false
+    :else true))
+
+(defn unwrap-const
+  [expr]
+  (if (const-expr? expr)
+    (if (vector? expr)
+      (recur (nth expr 1 nil))
+      expr)
+    expr))
+
+(defn- plain-col-key? [x]
+  (and (keyword? x) (not= :% x)))
+
+(defn- expr-mut-reduction* [expr wrap-ex?]
+  (let [xfn (row-fn* expr wrap-ex?)]
     (fn [arg-buf row]
       (if-some [xval (xfn row)]
         (u/add-to-mutable-list arg-buf xval)
         (reduced nil)))))
 
-(defn- unsafe-row-fn-call [f args]
-  (let [args (mapv row-fn args)]
-    (case (count args)
-      0 f
-      1 (comp f (first args))
-      2 (let [[a b] args] #(f (a %) (b %)))
-      3 (let [[a b c] args] #(f (a %) (b %) (c %)))
-      4 (let [[a b c d] args] #(f (a %) (b %) (c %) (d %)))
-      5 (let [[a b c d e] args] #(f (a %) (b %) (c %) (d %) (e %)))
-      (let [get-args (apply juxt args)]
-        #(apply f (get-args %))))))
+(defn- unsafe-row-fn-call* [f args wrap-ex?]
+  (case (count args)
+    0 f
+    1 (let [a0 (first args)]
+        (cond
+          (const-expr? a0)
+          (let [c0 (unwrap-const a0)] (fn [_] (f c0)))
 
-(defn- nil-safe-row-fn-call [f args]
-  (let [args (mapv row-fn args)]
-    (case (count args)
+          (plain-col-key? a0)
+          (fn [row] (f (get row a0)))
+
+          :else
+          (let [af (row-fn* a0 wrap-ex?)]
+            (fn [row] (f (af row))))))
+    2 (let [a0 (nth args 0)
+            a1 (nth args 1)
+            c0? (const-expr? a0)
+            c1? (const-expr? a1)]
+        (cond
+          (and (not c0?) c1?)
+          (let [c1 (unwrap-const a1)]
+            (if (plain-col-key? a0)
+              (if (identical? = f)
+                (fn [row] (= (get row a0) c1))
+                (fn [row] (f (get row a0) c1)))
+              (let [af (row-fn* a0 wrap-ex?)]
+                (fn [row] (f (af row) c1)))))
+
+          (and c0? (not c1?))
+          (let [c0 (unwrap-const a0)]
+            (if (plain-col-key? a1)
+              (if (identical? = f)
+                (fn [row] (= c0 (get row a1)))
+                (fn [row] (f c0 (get row a1))))
+              (let [bf (row-fn* a1 wrap-ex?)]
+                (fn [row] (f c0 (bf row))))))
+
+          (and (plain-col-key? a0) (plain-col-key? a1))
+          (if (identical? = f)
+            (fn [row] (= (get row a0) (get row a1)))
+            (fn [row] (f (get row a0) (get row a1))))
+
+          :else
+          (let [af (row-fn* a0 wrap-ex?)
+                bf (row-fn* a1 wrap-ex?)]
+            (fn [row] (f (af row) (bf row))))))
+    3 (let [af (row-fn* (nth args 0) wrap-ex?)
+            bf (row-fn* (nth args 1) wrap-ex?)
+            cf (row-fn* (nth args 2) wrap-ex?)]
+        (fn [row] (f (af row) (bf row) (cf row))))
+    4 (let [af (row-fn* (nth args 0) wrap-ex?)
+            bf (row-fn* (nth args 1) wrap-ex?)
+            cf (row-fn* (nth args 2) wrap-ex?)
+            df (row-fn* (nth args 3) wrap-ex?)]
+        (fn [row] (f (af row) (bf row) (cf row) (df row))))
+    5 (let [af (row-fn* (nth args 0) wrap-ex?)
+            bf (row-fn* (nth args 1) wrap-ex?)
+            cf (row-fn* (nth args 2) wrap-ex?)
+            df (row-fn* (nth args 3) wrap-ex?)
+            ef (row-fn* (nth args 4) wrap-ex?)]
+        (fn [row] (f (af row) (bf row) (cf row) (df row) (ef row))))
+    (let [get-args (apply juxt (mapv #(row-fn* % wrap-ex?) args))]
+      #(apply f (get-args %)))))
+
+(defn- nil-safe-row-fn-call* [f args wrap-ex?]
+  (let [args-fns (mapv #(row-fn* % wrap-ex?) args)]
+    (case (count args-fns)
       0 f
-      1 (let [[a] args]
+      1 (let [[a] args-fns]
           (fn apply1 [row]
             (when-some [aval (a row)]
               (f aval))))
-      2 (let [[a b] args]
+      2 (let [[a b] args-fns]
           (fn apply2 [row]
             (when-some [aval (a row)]
               (when-some [bval (b row)]
                 (f aval bval)))))
-      (let [as-rf (mapv expr-mut-reduction args)]
+      (let [as-rf (mapv #(expr-mut-reduction* % wrap-ex?) args)]
         (fn [row]
           (let [arg-buf (u/mutable-list)
                 arg-buf (reduce (fn [arg-buf f] (f arg-buf row)) arg-buf as-rf)]
@@ -138,7 +215,7 @@
   (when-some [j *implicit-joins*]
     (set! *implicit-joins* (conj j [relvar clause]))))
 
-(defn row-fn [expr]
+(defn- row-fn* [expr wrap-ex?]
   (cond
     (= [] expr) (constantly [])
 
@@ -173,10 +250,26 @@
 
         :else
         (case f
-          :and (apply every-pred (map row-fn args))
-          :or (apply some-fn (map row-fn args))
-          :not (unsafe-row-fn-call not args)
-          :if (let [[c t e] (map row-fn args)]
+          :and (let [fns (mapv #(row-fn* % wrap-ex?) args)]
+                 (case (count fns)
+                   0 (constantly true)
+                   1 (let [a (nth fns 0)] (fn [row] (boolean (a row))))
+                   2 (let [a (nth fns 0) b (nth fns 1)]
+                       (fn [row] (boolean (and (a row) (b row)))))
+                   3 (let [a (nth fns 0) b (nth fns 1) c (nth fns 2)]
+                       (fn [row] (boolean (and (a row) (b row) (c row)))))
+                   (apply every-pred fns)))
+          :or (let [fns (mapv #(row-fn* % wrap-ex?) args)]
+                (case (count fns)
+                  0 (constantly nil)
+                  1 (let [a (nth fns 0)] (fn [row] (let [v (a row)] (when v v))))
+                  2 (let [a (nth fns 0) b (nth fns 1)]
+                      (fn [row] (or (a row) (let [v (b row)] (when v v)))))
+                  3 (let [a (nth fns 0) b (nth fns 1) c (nth fns 2)]
+                      (fn [row] (or (a row) (b row) (let [v (c row)] (when v v)))))
+                  (apply some-fn fns)))
+          :not (unsafe-row-fn-call* not args wrap-ex?)
+          :if (let [[c t e] (map #(row-fn* % wrap-ex?) args)]
                 (if e
                   (fn [row]
                     (if (c row)
@@ -195,14 +288,16 @@
             (constantly v))
 
           (:relatum.engine/nil-safe :?)
-          (let [[f & args] args]
-            (add-expr-ex-handler (nil-safe-row-fn-call (to-function f) args) expr))
+          (let [[f & args] args
+                raw (nil-safe-row-fn-call* (to-function f) args wrap-ex?)]
+            (if wrap-ex? (add-expr-ex-handler raw expr) raw))
 
           (:relatum.engine/unsafe :!)
           (let [[f & args] args]
-            (unsafe-row-fn-call (to-function f) args))
+            (unsafe-row-fn-call* (to-function f) args wrap-ex?))
 
-          (add-expr-ex-handler (unsafe-row-fn-call (to-function f) args) expr))))
+          (let [raw (unsafe-row-fn-call* (to-function f) args wrap-ex?)]
+            (if wrap-ex? (add-expr-ex-handler raw expr) raw)))))
 
     (keyword? expr) expr
 
@@ -210,27 +305,17 @@
 
     :else (constantly expr)))
 
-(defn call-expr? [expr]
-  (vector? expr))
-
-(defn operator [expr]
-  (when (call-expr? expr) (nth expr 0)))
-
-(defn const-expr?
+(defn row-fn
+  "Compile a relic expression to a function of a row with per-expression error wrapping."
   [expr]
-  (cond
-    (vector? expr) (contains? #{:_ :relatum.engine/esc} (operator expr))
-    (keyword? expr) false
-    (fn? expr) false
-    :else true))
+  (row-fn* expr true))
 
-(defn unwrap-const
+(defn row-fn-raw
+  "Compile a relic expression without per-row try/catch wrappers. Callers running
+  over batches should enclose the batch loop in one outer try/catch and re-run
+  failing rows via `row-fn` to preserve identical exception messages and ex-data."
   [expr]
-  (if (const-expr? expr)
-    (if (vector? expr)
-      (recur (nth expr 1 nil))
-      expr)
-    expr))
+  (row-fn* expr false))
 
 (defn eq-expr? [expr]
   (= = (operator expr)))
