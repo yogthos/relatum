@@ -56,11 +56,14 @@ means `balance <= 100 <= 500`. To keep rows inside an interval, spell it
 ;; [:agg [group-cols] bindings] groups rows; group by nothing for a whole-table total
 (rc/q db [[:from :person] [:agg [] [:n count]]])
 ;; => ({:n 3})
+
+;; inspect access paths, index lookups, and count shortcuts without materializing
+(rc/explain-str db [[:from :person] [:where [= :id 1]]])
 ```
 
-Joins, the remaining aggregates (`rel/sum`, `rel/avg`, ...), sorting, and
-sub-selects are the same query language with `relatum.engine` aliased.
-[docs/queries.md](docs/queries.md) covers them.
+Joins, the remaining aggregates (`rel/sum`, `rel/avg`, ...), sorting,
+plan inspection (`rc/explain`), and sub-selects are the same query language
+with `relatum.engine` aliased. [docs/queries.md](docs/queries.md) covers them.
 
 ## Nested access
 
@@ -143,8 +146,8 @@ graph weighted; edges without one default to weight 1.0.
 ```
 
 Layout is CSR (compressed sparse row): forward and reverse adjacency in
-flat long arrays, so a build is O(V+E) and every algorithm is a tight loop
-over primitive arrays. See
+flat long arrays, so a build is O(V+E), every algorithm is a tight loop
+over primitive arrays, and PageRank runs in a `jolt.native` region. See
 [docs/graphs.md](docs/graphs.md).
 
 ## Performance
@@ -155,8 +158,12 @@ support:
 
 - Materialize the queries you run repeatedly. `rel/mat` installs a query's
   dataflow into the database; after that a read doesn't re-plan, and every
-  write updates the result incrementally. You pay a little on each write and
-  save the whole computation on each read. A materialized aggregate answers
+  write updates the result incrementally. Materialized pipelines prune unread
+  columns ahead of joins, filters and extensions, cancel net-zero deltas so
+  unchanged materialized results keep their object identity, and answer
+  whole-table, indexed-group, and prefix-equality `count` aggregates directly
+  from maintained table sets and index buckets. You pay a little on each write
+  and save the whole computation on each read. A materialized aggregate answers
   hundreds of times faster than reducing over the rows on every call, and a
   materialized join several times faster than rebuilding it with `map`.
 
@@ -174,9 +181,16 @@ support:
   ;; => ({:total 625.0})
   ```
 
+- Inspect query plans and incremental work. `(rc/explain db query)` and
+  `(rc/explain-str db query)` show whether `:where` clauses hit a maintained
+  index or scan, whether an `:agg` uses a count shortcut, and which indexes a
+  join reuses — without materializing anything. For watched queries,
+  `(rel/track-transact db {:work true} tx...)` reports net deltas processed per
+  dataflow node and stage.
 - Don't put a cold query in a hot loop. A query you never materialized is
-  planned again on every call, roughly 9–90× the plain equivalent at this
-  size. Fine for one-offs and exploration. For "rows where this column is
+  planned again on every call, though cold aggregates evaluate in a single
+  batch pass and count shortcuts read table sets or index buckets directly.
+  Fine for one-offs and exploration. For "rows where this column is
   that value", `(rc/lookup db :order :cust-id 42)` reads the column's
   index (foreign keys, keys and unique columns all have one) without
   planning anything.
@@ -191,7 +205,7 @@ support:
   `rel/transact` with the same map. `bench/bulk.clj` measures both.
 
 The costs sit where you would expect them: planning on cold reads, index
-maintenance on writes. None of this needed engine tuning.
+maintenance on writes.
 
 ## Updating and deleting
 

@@ -198,17 +198,25 @@ index (`:order/by-cust-id`) — redeclaring it is a no-op. For "rows where col
 from any index led by that column, else a query). Range reads want
 `(s/create-index :order [:created] :type :btree)` and `subseq`.
 
-## Views, branching, change tracking
+## Views, branching, change tracking, inspection
 
 ```clojure
 (def db' (rel/mat db [[:from :person] [:agg [] [:total [rel/sum :balance]]]]))
 (rel/what-if db query [:insert :person {:id 9 :name "X"}])  ; query the branch
-(rel/track-transact db tx)  ; {:result db' :changes {query {:added [...] :deleted [...]}}}
+(rel/track-transact db tx)               ; {:db db' :changes {query {:added [...] :deleted [...]}}}
+(rel/track-transact db {:work true} tx)  ; adds :work {:nodes ... :stages ... :total ...}
+(rc/explain db query)                    ; read-only plan: :materialized, :where, :count-shortcut, :steps
+(rc/explain-str db query)                ; human-readable plan summary
 ```
 
 Materialize the queries you run repeatedly; writes get slightly slower,
-materialized reads become free. Views branch with the database — two transacts
-off the same db share nothing.
+materialized reads become free. Materialized queries prune unread columns
+before joins, filters and extensions, cancel net-zero deltas (preserving
+result-set identity when unchanged), and answer whole-table, indexed-group,
+and prefix-equality `count` aggregates directly from table sets and index
+buckets. Unique constraints validate against the transaction outcome, so
+multi-command swaps succeed and no-op transactions return the identical db.
+Views branch with the database — two transacts off the same db share nothing.
 
 ## Graphs
 

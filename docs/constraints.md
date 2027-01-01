@@ -93,7 +93,10 @@ A rejected insert reports like this:
 ```
 
 Because both sides of a transaction are checked at the end, inserting a child
-and its parent in one `rel/transact` works in either order.
+and its parent in one `rel/transact` works in either order. Unique constraints
+are likewise validated against the transaction's final state, so multi-command
+swaps (e.g. swapping unique values across two rows) succeed as long as no
+collision remains when the transaction commits.
 
 ## Cascade deletes
 

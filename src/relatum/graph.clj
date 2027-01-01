@@ -9,7 +9,8 @@
 
   Results come back as seqs of row maps {:node value ...}, so they can be
   re-transacted into the database."
-  (:require [relatum.engine :as rel]))
+  (:require [jolt.native :refer [native]]
+            [relatum.engine :as rel]))
 
 (defrecord Graph [^longs fwd-offsets ^longs fwd-targets
                   ^longs rev-offsets ^longs rev-targets
@@ -367,34 +368,54 @@
              :distance (double (aget dist to))}))))))
 
 ;; ── PageRank ───────────────────────────────────────────────────────────
+(defn- pagerank-native!
+  "Run PageRank power iterations over CSR arrays in a Jolt native region."
+  [^long nn ^longs fo ^longs ro ^longs rt ^doubles rank ^doubles rank2
+   ^double damping ^long iters]
+  (native [^long nn ^longs fo ^longs ro ^longs rt ^doubles rank ^doubles rank2
+           ^double damping ^long iters]
+    (let [inv-n (/ 1.0 (double nn))]
+      (loop [i 0]
+        (when (< i nn)
+          (aset rank i inv-n)
+          (recur (inc i))))
+      (loop [iter 0]
+        (when (< iter iters)
+          (let [ds (loop [u 0 acc 0.0]
+                     (if (< u nn)
+                       (if (= (aget fo (inc u)) (aget fo u))
+                         (recur (inc u) (+ acc (aget rank u)))
+                         (recur (inc u) acc))
+                       acc))
+                base (+ (* (- 1.0 damping) inv-n) (* damping (* ds inv-n)))]
+            (loop [v 0]
+              (when (< v nn)
+                (let [end (aget ro (inc v))
+                      sum (loop [j (aget ro v) s 0.0]
+                            (if (< j end)
+                              (let [u (aget rt j)
+                                    od (- (aget fo (inc u)) (aget fo u))]
+                                (if (pos? od)
+                                  (recur (inc j) (+ s (/ (aget rank u) (double od))))
+                                  (recur (inc j) s)))
+                              s))]
+                  (aset rank2 v (+ base (* damping sum))))
+                (recur (inc v))))
+            (loop [i 0]
+              (when (< i nn)
+                (aset rank i (aget rank2 i))
+                (recur (inc i)))))
+          (recur (inc iter)))))))
+
 (defn pagerank
   "flatiron's PageRank: damping and iters. Returns rows of
    {:node n :rank r} whose ranks sum to ~1.0."
   [^Graph g & {:keys [damping iters] :or {damping 0.85 iters 20}}]
   (let [nn (.n-nodes g)
         ^longs fo (.fwd-offsets g) ^longs ro (.rev-offsets g) ^longs rt (.rev-targets g)
-        rank (double-array nn) rank2 (double-array nn)
-        init (/ 1.0 (double nn))]
-    (dotimes [i nn] (aset rank i init))
-    (dotimes [_iter iters]
-      (let [ds (loop [u 0 ds 0.0]
-                 (if (< u nn)
-                   (if (= (aget fo (unchecked-inc u)) (aget fo u))
-                     (recur (unchecked-inc u) (+ ds (aget rank u)))
-                     (recur (unchecked-inc u) ds))
-                   ds))
-            base (+ (/ (- 1.0 damping) (double nn)) (* damping (/ ds (double nn))))]
-        (dotimes [v nn]
-          (let [sum (loop [j (aget ro v) s 0.0]
-                      (if (< j (aget ro (unchecked-inc v)))
-                        (let [u (aget rt j)
-                              od (unchecked-subtract (aget fo (unchecked-inc u)) (aget fo u))]
-                          (if (pos? od)
-                            (recur (unchecked-inc j) (+ s (/ (aget rank u) (double od))))
-                            (recur (unchecked-inc j) s)))
-                        s))]
-            (aset rank2 v (+ base (* damping sum)))))
-        (dotimes [i nn] (aset rank i (aget rank2 i)))))
+        rank (double-array nn) rank2 (double-array nn)]
+    (when (pos? nn)
+      (pagerank-native! nn fo ro rt rank rank2 (double damping) (long iters)))
     (for [i (range nn)]
       {:node (decode-id g i) :rank (aget rank i)})))
 

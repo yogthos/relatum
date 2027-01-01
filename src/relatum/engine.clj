@@ -294,6 +294,12 @@
   [db & queries]
   (reduce dataflow/unwatch db queries))
 
+(defn- track-transact-opts? [x]
+  (and (map? x)
+       (seq x)
+       (every? #{:work :relatum/work} (keys x))
+       (every? boolean? (vals x))))
+
 (defn track-transact
   "Like transact, but instead of returning you a database, returns a map of
 
@@ -313,13 +319,9 @@
   The :changes allow you to react to additions/removals from derived queries, and build reactive systems."
   [db & tx]
   (let [tx (vec tx)
-        opts? (fn [x]
-                (and (map? x)
-                     (or (contains? x :work)
-                         (contains? x :relatum/work))))
         [opts cmds] (cond
-                      (and (seq tx) (opts? (first tx))) [(first tx) (rest tx)]
-                      (and (> (count tx) 1) (opts? (last tx))) [(last tx) (butlast tx)]
+                      (and (seq tx) (track-transact-opts? (first tx))) [(first tx) (rest tx)]
+                      (and (> (count tx) 1) (track-transact-opts? (last tx))) [(last tx) (butlast tx)]
                       :else [nil tx])]
     (if opts
       (dataflow/track-transact db cmds
@@ -335,14 +337,16 @@
 ;; query planning inspection
 
 (defn explain
-  "Read-only explanation of a query's where clause access paths.
+  "Read-only explanation of a query's access paths, count shortcuts, and joins.
 
   Returns data, built from where-plans/plan-score/choose-plan:
 
     {:query query
+     :materialized bool
+     :count-shortcut {...}|nil
      :where [{:step i :exprs [...]
               :plan {...} :type :lookup|:scan :index index-relvar|nil
-              :score n :reason \"...\"
+              :score n :reason \"...\" :residual-exprs [...]
               :predicates [{:expr e :plan ... :type ... :index ... :score n} ...]
               :alternatives [{:plan p :type ... :index ... :score n
                               :chosen bool :reason \"...\"} ...]} ...]
@@ -465,7 +469,7 @@
   (let [f (e/row-fn expr)]
     {:default false
      :reducer #(some f %)
-     :combiner #(and %1 %2)
+     :combiner #(or %1 %2)
      :complete boolean}))
 
 (defn not-any

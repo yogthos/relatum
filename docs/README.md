@@ -8,7 +8,7 @@ a plain immutable map.
 - [Tables](tables.md) — declaring tables, column attributes, the registry
 - [Types](types.md) — the type vocabulary and how values are coerced
 - [Queries](queries.md) — the query language, expressions, aggregation,
-  nested access
+  plan inspection (`explain`), nested access
 - [Writing data](writing-data.md) — inserts, updates, deletes, transactions
 - [CSV](csv.md) — loading tables from CSV text and exporting them
 - [Constraints](constraints.md) — what a declaration enforces, foreign keys,

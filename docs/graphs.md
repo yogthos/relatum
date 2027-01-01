@@ -103,9 +103,10 @@ default to 1.0. Dijkstra runs over the weights:
 (g/connected-components gr)        ;; {:node n :component rep}
 ```
 
-`connected-components` treats edges as undirected (it propagates labels over
-both forward and reverse adjacency) and reports each component by its
-lowest-id member, decoded to its node value.
+PageRank runs its power-iteration loop in a `jolt.native` region directly over
+the CSR arrays. `connected-components` treats edges as undirected (it
+propagates labels over both forward and reverse adjacency) and reports each
+component by its lowest-id member, decoded to its node value.
 
 ## Transacting results back
 
