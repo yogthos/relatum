@@ -71,8 +71,8 @@ transaction per row, so there is little left to gain by going around it.
 ## Updating
 
 `rc/update` takes a where-expression and a function of the old row, plus any
-extra arguments for it, like `clojure.core/update`. It is read, then delete
-and re-insert, so the new row shape is validated against the schema too:
+extra arguments for it, like `clojure.core/update`. Every matching row is
+recomputed and validated against the schema before the transaction commits:
 
 ```clojure
 (def db (rc/update db :person [= :id 1] assoc :balance 10.0))
@@ -83,10 +83,11 @@ The engine's own `[:update table fn-or-map exprs]` command (below) also takes
 a map like `{:balance inc}`, but `rc/update` does not, so stick to functions
 here.
 
-All matching rows are replaced in one transaction. An update whose final
-state is valid therefore succeeds even when no intermediate state would be,
-so swapping the unique values of two rows works, and a rejected update leaves
-the database untouched.
+Unique constraints are validated against the transaction's final state, so an
+update (or multi-command transaction) whose end state is valid succeeds even
+when intermediate steps would collide — such as swapping the unique values of
+two rows. A rejected write leaves the database untouched, and a no-op
+transaction returns the identical database value.
 
 ## Deleting
 
@@ -177,12 +178,23 @@ inserts collide only when the rows differ but agree on a constrained key:
 ## Watching for changes
 
 `watch` a query and `track-transact` tells you what a transaction added and
-removed from it:
+removed from it (reporting net changes — cancelled writes and updates to
+unread columns produce empty `:added`/`:deleted` and preserve materialized
+result-set identity):
 
 ```clojure
 (def wdb (rel/watch db [[:from :person]]))
 (:changes (rel/track-transact wdb [:insert :person {:id 7 :name "Radia"}]))
 ;; => {[[:from :person]] {:added [{:id 7, :name "Radia"}], :deleted []}}
+```
+
+Pass `{:work true}` before the commands (or use `rel/track-transact-with-work`)
+to include a per-transaction `:work` report (`{:nodes ... :stages ... :total ...}`)
+counting net deltas processed by each dataflow stage:
+
+```clojure
+(:work (rel/track-transact wdb {:work true}
+                           [:insert :person {:id 7 :name "Radia"}]))
 ```
 
 `unwatch` stops tracking. This is the seam a reactive UI or an agent's

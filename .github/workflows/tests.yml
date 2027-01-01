@@ -7,7 +7,7 @@ on:
 
 # pinned: a new jolt release would change what CI runs on
 env:
-  JOLT_VERSION: v0.8.23
+  JOLT_VERSION: v0.8.37
 
 jobs:
   tests:

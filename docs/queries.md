@@ -115,6 +115,11 @@ are functions in `relatum.engine` that build one:
 - `rel/count-distinct expr`, `rel/set-concat expr` — distinct count, or every
   value as a set.
 
+Count-only aggregates (`[:agg [] [:n count]]`, grouped `[:agg [:col] [:n count]]`
+over a matching maintained index, and equality-filtered counts over a leading
+index prefix) are answered directly from the table set or index buckets without
+grouping rows.
+
 ## Options map
 
 `q` (both `rc/q` and `rel/q`) takes a third argument: `{:sort :rsort :xf :into}`.
@@ -160,6 +165,28 @@ can't exfiltrate data through them.
 (rel/row db [[:from :customer]] [= :id 7])   ;; first matching row, or nil
 (rel/exists? db [[:from :customer]] [= :name "ada"])  ;; => true
 ```
+
+## Inspecting query plans
+
+`rc/explain` (same as `rel/explain`) inspects how a query will run against the
+database's currently materialized indexes without materializing or mutating
+anything. `rc/explain-str` renders the returned map for reading:
+
+```clojure
+(rc/explain db [[:from :person] [:where [= :name "Ada"]]])
+;; => {:query ..., :materialized false, :count-shortcut nil,
+;;     :where [{:step 1, :type :lookup|:scan, :index ..., :score ...,
+;;              :reason "...", :residual-exprs [...], :predicates [...],
+;;              :alternatives [...]}],
+;;     :steps [...]}
+
+(rc/explain-str db [[:from :person] [:where [= :name "Ada"]]])
+```
+
+It reports whether the query is already `:materialized`, whether each `:where`
+clause hits a maintained index (`:lookup`) or scans (`:scan`), any
+`:count-shortcut` on `:agg`, and which indexes `:join`/`:left-join` steps
+reuse.
 
 ## Trying a change without committing
 

@@ -12,10 +12,12 @@ translation of relic's `impl/` namespaces, and relic's test suite came with
 it, so `engine_test.clj` (110 tests) is the port's acceptance gate.
 
 - `relatum.engine` — the public surface: `q`, `transact`, `mat`, `watch`,
-  aggregates, helpers. Everything in [Queries](queries.md) and
-  [Writing data](writing-data.md) bottoms out here.
+  `explain`/`explain-str`, aggregates, helpers. Everything in
+  [Queries](queries.md) and [Writing data](writing-data.md) bottoms out here.
 - `relatum.engine.dataflow` — the incremental engine itself: graph
-  construction, nodes, transaction application.
+  construction, nodes, transaction application, net-delta cancellation,
+  materialized column pruning (`:retain`), index-backed count shortcuts, cold
+  batch aggregation, deferred unique validation, and plan/work reporting.
 - `relatum.engine.relvar` / `expr` / `util` / `agg_index` — relvar shape,
   expression compilation, shared helpers, aggregate index trees.
 - `relatum.engine.db` — the `Database` deftype that carries the dataflow
@@ -49,6 +51,8 @@ verdicts into exceptions or engine ops.
   references (through the parent's pk index when the db keeps one), then
   transacts. Also serves nested access: `index` reads a named nested map
   strictly, `ensure-index` installs one declared after the db was built.
+- `relatum.graph` — CSR graph algorithms over any two-column edge table or
+  query, with PageRank's iterative numeric kernel compiled via `jolt.native`.
 - `relatum.query` — a single-arity `rows`/`insert` over the engine. It exists
   because writ's `ann` rejects multi-arity fns and the engine's `q` and
   `transact` are variadic, so a signature could not be given to them

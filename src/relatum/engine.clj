@@ -294,15 +294,72 @@
   [db & queries]
   (reduce dataflow/unwatch db queries))
 
+(defn- track-transact-opts? [x]
+  (and (map? x)
+       (seq x)
+       (every? #{:work :relatum/work} (keys x))
+       (every? boolean? (vals x))))
+
 (defn track-transact
   "Like transact, but instead of returning you a database, returns a map of
 
-    :result the result of (apply transact db tx)
+    :db the result of (apply transact db tx)
     :changes a map of {query {:added [row1, row2 ...], :deleted [row1, row2, ..]}, ..}
+
+  Pass an options map first to opt into a per-transaction work report:
+
+    (track-transact db {:work true} tx...)
+
+  which adds
+
+    :work {:nodes {node-key {:added n :deleted n :calls n}, ...}
+           :stages {operator {:added n :deleted n :calls n}, ...}
+           :total {:added n :deleted n :calls n}}
 
   The :changes allow you to react to additions/removals from derived queries, and build reactive systems."
   [db & tx]
-  (dataflow/track-transact db tx))
+  (let [tx (vec tx)
+        [opts cmds] (cond
+                      (and (seq tx) (track-transact-opts? (first tx))) [(first tx) (rest tx)]
+                      (and (> (count tx) 1) (track-transact-opts? (last tx))) [(last tx) (butlast tx)]
+                      :else [nil tx])]
+    (if opts
+      (dataflow/track-transact db cmds
+                               {:work (or (:work opts) (:relatum/work opts))})
+      (dataflow/track-transact db cmds))))
+
+(defn track-transact-with-work
+  "Like track-transact, always including the opt-in :work report."
+  [db & tx]
+  (dataflow/track-transact db tx {:work true}))
+
+;; --
+;; query planning inspection
+
+(defn explain
+  "Read-only explanation of a query's access paths, count shortcuts, and joins.
+
+  Returns data, built from where-plans/plan-score/choose-plan:
+
+    {:query query
+     :materialized bool
+     :count-shortcut {...}|nil
+     :where [{:step i :exprs [...]
+              :plan {...} :type :lookup|:scan :index index-relvar|nil
+              :score n :reason \"...\" :residual-exprs [...]
+              :predicates [{:expr e :plan ... :type ... :index ... :score n} ...]
+              :alternatives [{:plan p :type ... :index ... :score n
+                              :chosen bool :reason \"...\"} ...]} ...]
+     :steps [...]}
+
+  Does not materialize or mutate the database. See also explain-str."
+  [db query]
+  (dataflow/explain db query))
+
+(defn explain-str
+  "Human-readable form of (explain db query)."
+  ([db query] (dataflow/explain-str (dataflow/explain db query)))
+  ([explained] (dataflow/explain-str explained)))
 
 ;; --
 ;; query analysis
@@ -412,7 +469,7 @@
   (let [f (e/row-fn expr)]
     {:default false
      :reducer #(some f %)
-     :combiner #(and %1 %2)
+     :combiner #(or %1 %2)
      :complete boolean}))
 
 (defn not-any

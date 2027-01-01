@@ -245,6 +245,30 @@
                   [:insert :customer {:id 8 :name "grace"}]))
        {[[:from :customer]] {:added [{:id 8, :name "grace"}] :deleted []}})
 
+(check "track-transact with opt-in work report"
+       (let [r (rel/track-transact
+                 (rel/watch cust-db [[:from :customer]])
+                 {:work true}
+                 [:insert :customer {:id 8 :name "grace"}])]
+         [(contains? r :work)
+          (pos? (get-in r [:work :total :added]))
+          (= (:work r)
+             (:work (rel/track-transact-with-work
+                      (rel/watch cust-db [[:from :customer]])
+                      [:insert :customer {:id 8 :name "grace"}])))])
+       [true true true])
+
+(check "explain and explain-str"
+       (let [db (rel/mat cust-db [[:from :customer] [:hash :name]])
+             q [[:from :customer] [:where [= :name "ada"]]]
+             ex (rc/explain db q)]
+         [(:materialized ex)
+          (get-in ex [:where 0 :type])
+          (boolean (re-find #"lookup" (rc/explain-str ex)))
+          (get-in (rc/explain db [[:from :customer] [:agg [] [:n count]]])
+                  [:count-shortcut :kind])])
+       [false :lookup true :table])
+
 ;; ---- queries.md: nested access -------------------------------------------
 
 (s/create-table :vcust [[:id :int :primary :key] [:name :text]])
@@ -554,6 +578,10 @@
 (check "readme: whole-table count"
        (rc/q rmdb [[:from :rmperson] [:agg [] [:n count]]])
        '({:n 3}))
+
+(check "readme: explain-str"
+       (boolean (re-find #"lookup" (rc/explain-str rmdb [[:from :rmperson] [:where [= :id 1]]])))
+       true)
 
 (check "readme: a materialized aggregate answers and follows writes"
        (let [q [[:from :rmperson] [:agg [] [:total [rel/sum :balance]]]]
