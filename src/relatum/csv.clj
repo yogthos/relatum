@@ -43,7 +43,7 @@
    `meta` [n-rows n-fields err-line]. err-line > 0 signals unterminated quote."
   [^bytes buf ^long n ^long sep ^longs meta]
   (native [^bytes buf ^long n ^long sep ^longs meta]
-    (loop [i 0 state 0 quoted 0 rf 0 nrows 0 nfields 0 line 1 qline 1]
+    (loop [i 0 state 0 rf 0 nrows 0 nfields 0 line 1 qline 1]
       (if (>= i n)
         (cond
           (= state 2)
@@ -59,37 +59,36 @@
             (aset meta 2 0))
 
           :else
-          ;; Final row: skip if single unquoted empty field (blank)
-          (let [blank-single (and (zero? rf) (zero? quoted) (= state 0))]
-            (aset meta 0 (if blank-single nrows (inc nrows)))
-            (aset meta 1 (if blank-single nfields (+ nfields (inc rf))))
+          (do
+            (aset meta 0 (inc nrows))
+            (aset meta 1 (+ nfields (inc rf)))
             (aset meta 2 0)))
         (let [c (aget buf i)]
           (if (= state 2)
             ;; :quoted
             (if (= c 34)
-              (recur (inc i) 3 1 rf nrows nfields line qline)
-              (recur (inc i) 2 1 rf nrows nfields (if (= c 10) (inc line) line) qline))
+              (recur (inc i) 3 rf nrows nfields line qline)
+              (recur (inc i) 2 rf nrows nfields (if (= c 10) (inc line) line) qline))
             ;; :start (0), :unquoted (1), :after-quote (3)
             (cond
               (and (= c 34) (= state 3))
-              (recur (inc i) 2 1 rf nrows nfields line qline)
+              (recur (inc i) 2 rf nrows nfields line qline)
 
               (and (= c 34) (= state 0))
-              (recur (inc i) 2 1 rf nrows nfields line line)
+              (recur (inc i) 2 rf nrows nfields line line)
 
               (= c sep)
-              (recur (inc i) 0 0 (inc rf) nrows nfields line qline)
+              (recur (inc i) 0 (inc rf) nrows nfields line qline)
 
               (or (= c 10) (= c 13))
               (let [crlf (and (= c 13) (< (inc i) n) (= 10 (aget buf (inc i))))
                     next-i (if crlf (+ i 2) (inc i))]
                 (if (and (= state 0) (zero? rf))
-                  (recur next-i 0 0 0 nrows nfields (inc line) qline)
-                  (recur next-i 0 0 0 (inc nrows) (+ nfields (inc rf)) (inc line) qline)))
+                  (recur next-i 0 0 nrows nfields (inc line) qline)
+                  (recur next-i 0 0 (inc nrows) (+ nfields (inc rf)) (inc line) qline)))
 
               :else
-              (recur (inc i) 1 quoted rf nrows nfields line qline))))))))
+              (recur (inc i) 1 rf nrows nfields line qline))))))))
 
 (defn- csv-scan-fill-native!
   "Pass 2 over UTF-8 CSV bytes: record row offsets, 1-based row start lines,
@@ -156,7 +155,7 @@
   "Return the first row index (starting at `start-row`) whose field count
    differs from `expected`, or -1 if every row matches."
   [^longs row-off ^long start-row ^long n-rows ^long expected]
-  (native ^:hold-gc [^longs row-off ^long start-row ^long n-rows ^long expected]
+  (native [^longs row-off ^long start-row ^long n-rows ^long expected]
     (loop [r start-row]
       (if (< r n-rows)
         (if (not= (- (aget row-off (inc r)) (aget row-off r)) expected)
@@ -181,18 +180,18 @@
             (aset out-status oi 2)
             (let [s0 (aget f-start fi)
                   e0 (aget f-end fi)
-                  ;; Trim ASCII whitespace [0..32]
+                  ;; Trim ASCII Character/isWhitespace (9..13, 28..31, 32)
                   s (loop [p s0]
                       (if (< p e0)
                         (let [b (aget buf p)]
-                          (if (and (>= b 0) (<= b 32))
+                          (if (or (= b 32) (and (>= b 9) (<= b 13)) (and (>= b 28) (<= b 31)))
                             (recur (inc p))
                             p))
                         p))
                   e (loop [p e0]
                       (if (> p s)
                         (let [b (aget buf (dec p))]
-                          (if (and (>= b 0) (<= b 32))
+                          (if (or (= b 32) (and (>= b 9) (<= b 13)) (and (>= b 28) (<= b 31)))
                             (recur (dec p))
                             p))
                         p))]
@@ -251,14 +250,14 @@
                     s (loop [p s0]
                         (if (< p e0)
                           (let [b (aget buf p)]
-                            (if (and (>= b 0) (<= b 32))
+                            (if (or (= b 32) (and (>= b 9) (<= b 13)) (and (>= b 28) (<= b 31)))
                               (recur (inc p))
                               p))
                           p))
                     e (loop [p e0]
                         (if (> p s)
                           (let [b (aget buf (dec p))]
-                            (if (and (>= b 0) (<= b 32))
+                            (if (or (= b 32) (and (>= b 9) (<= b 13)) (and (>= b 28) (<= b 31)))
                               (recur (dec p))
                               p))
                           p))]
@@ -312,14 +311,14 @@
                   s (loop [p s0]
                       (if (< p e0)
                         (let [b (aget buf p)]
-                          (if (and (>= b 0) (<= b 32))
+                          (if (or (= b 32) (and (>= b 9) (<= b 13)) (and (>= b 28) (<= b 31)))
                             (recur (inc p))
                             p))
                         p))
                   e (loop [p e0]
                       (if (> p s)
                         (let [b (aget buf (dec p))]
-                          (if (and (>= b 0) (<= b 32))
+                          (if (or (= b 32) (and (>= b 9) (<= b 13)) (and (>= b 28) (<= b 31)))
                             (recur (dec p))
                             p))
                         p))
@@ -397,35 +396,35 @@
 
 (defn- scan-csv-bytes
   "Run the two-pass native ^bytes scanner. Returns a map with arrays, or nil
-   when separator is non-ASCII (caller falls back to char scanner)."
+   when separator is not an ASCII char (caller falls back to char scanner)."
   [^String text sep]
-  (let [sep-code (long (int sep))]
-    (when (< sep-code 128)
-      (let [^bytes buf (.getBytes text "UTF-8")
-            n (long (alength buf))
-            ascii? (== n (count text))]
-        (if (zero? n)
-          {:text text :buf buf :ascii? ascii? :n-rows 0 :n-fields 0
-           :row-off (long-array 1) :row-line (long-array 0)
-           :f-start (long-array 0) :f-end (long-array 0) :f-flags (long-array 0)}
-          (let [meta (long-array 3)]
-            (csv-scan-count-native! buf n sep-code meta)
-            (let [err-line (aget meta 2)]
-              (when (pos? err-line)
-                (throw (unterminated err-line)))
-              (let [n-rows (aget meta 0)
-                    n-fields (aget meta 1)
-                    row-off (long-array (unchecked-inc n-rows))
-                    row-line (long-array n-rows)
-                    f-start (long-array n-fields)
-                    f-end (long-array n-fields)
-                    f-flags (long-array n-fields)]
-                (when (pos? n-rows)
-                  (csv-scan-fill-native! buf n sep-code row-off row-line f-start f-end f-flags))
-                {:text text :buf buf :ascii? ascii?
-                 :n-rows n-rows :n-fields n-fields
-                 :row-off row-off :row-line row-line
-                 :f-start f-start :f-end f-end :f-flags f-flags}))))))))
+  (when (and (char? sep) (< (long (int sep)) 128))
+    (let [sep-code (long (int sep))
+          ^bytes buf (.getBytes text "UTF-8")
+          n (long (alength buf))
+          ascii? (== n (count text))]
+      (if (zero? n)
+        {:text text :buf buf :ascii? ascii? :n-rows 0 :n-fields 0
+         :row-off (long-array 1) :row-line (long-array 0)
+         :f-start (long-array 0) :f-end (long-array 0) :f-flags (long-array 0)}
+        (let [meta (long-array 3)]
+          (csv-scan-count-native! buf n sep-code meta)
+          (let [err-line (aget meta 2)]
+            (when (pos? err-line)
+              (throw (unterminated err-line)))
+            (let [n-rows (aget meta 0)
+                  n-fields (aget meta 1)
+                  row-off (long-array (unchecked-inc n-rows))
+                  row-line (long-array n-rows)
+                  f-start (long-array n-fields)
+                  f-end (long-array n-fields)
+                  f-flags (long-array n-fields)]
+              (when (pos? n-rows)
+                (csv-scan-fill-native! buf n sep-code row-off row-line f-start f-end f-flags))
+              {:text text :buf buf :ascii? ascii?
+               :n-rows n-rows :n-fields n-fields
+               :row-off row-off :row-line row-line
+               :f-start f-start :f-end f-end :f-flags f-flags})))))))
 
 (defn- parse-lines-slow
   "Fallback char-by-char parser for non-ASCII separators."
@@ -521,28 +520,29 @@
 
   opts: :separator, a char (default \\,)."
   ([text] (parse text nil))
-  ([text {:keys [separator] :or {separator \,}}]
-   (if-some [{:keys [buf ascii? n-rows row-off f-start f-end f-flags]}
-             (scan-csv-bytes text separator)]
-     (let [^longs row-off row-off
-           ^longs f-start f-start
-           ^longs f-end f-end
-           ^longs f-flags f-flags
-           ^bytes buf buf
-           ascii? (boolean ascii?)
-           n-rows (long n-rows)]
-       (loop [r 0 out (transient [])]
-         (if (< r n-rows)
-           (let [f0 (aget row-off r)
-                 f1 (aget row-off (unchecked-inc r))
-                 fields (loop [fi f0 row (transient [])]
-                          (if (< fi f1)
-                            (recur (unchecked-inc fi)
-                                   (conj! row (extract-field text buf ascii? f-start f-end f-flags fi)))
-                            (persistent! row)))]
-             (recur (unchecked-inc r) (conj! out fields)))
-           (persistent! out))))
-     (mapv second (parse-lines-slow text separator)))))
+  ([text {:keys [separator]}]
+   (let [separator (or separator \,)]
+     (if-some [{:keys [buf ascii? n-rows row-off f-start f-end f-flags]}
+               (scan-csv-bytes text separator)]
+       (let [^longs row-off row-off
+             ^longs f-start f-start
+             ^longs f-end f-end
+             ^longs f-flags f-flags
+             ^bytes buf buf
+             ascii? (boolean ascii?)
+             n-rows (long n-rows)]
+         (loop [r 0 out (transient [])]
+           (if (< r n-rows)
+             (let [f0 (aget row-off r)
+                   f1 (aget row-off (unchecked-inc r))
+                   fields (loop [fi f0 row (transient [])]
+                            (if (< fi f1)
+                              (recur (unchecked-inc fi)
+                                     (conj! row (extract-field text buf ascii? f-start f-end f-flags fi)))
+                              (persistent! row)))]
+               (recur (unchecked-inc r) (conj! out fields)))
+             (persistent! out))))
+       (mapv second (parse-lines-slow text separator))))))
 
 (defn- cell-text
   "A value as the text read-value takes back: keywords without their colon,
@@ -570,8 +570,9 @@
 
   opts: :separator, a char (default \\,)."
   ([rows] (write rows nil))
-  ([rows {:keys [separator] :or {separator \,}}]
-   (let [sb (StringBuilder.)
+  ([rows {:keys [separator]}]
+   (let [separator (or separator \,)
+         sb (StringBuilder.)
          sep (str separator)]
      (doseq [row rows]
        (.append sb (str/join sep (map #(quote-cell separator %) row)))
@@ -644,20 +645,25 @@
               (throw (ex-info (str "Line " line " has " actual " fields, the header has " n-cols)
                               {:relatum/error :csv-width :table table-name :line line
                                :expected n-cols :actual actual})))))
-        ;; Resolve header columns once against the schema
+        ;; Validate all header names before allocating arrays or running native parsers
         (let [col-by-name (into {} (map (juxt :name identity)) (:columns t))
-              col-specs
-              (mapv (fn [idx nm]
-                      (let [c (get col-by-name nm)]
-                        (when-not c
-                          (throw (ex-info (str "Unknown column " (pr-str nm) " for " table-name)
-                                          {:relatum/error :unknown-column :table table-name
-                                           :column nm :known (plan/column-names t)
-                                           :line (aget row-line start-row)})))
-                        (let [kind (get-in c [:type :kind])
+              first-body-line (aget row-line start-row)]
+          (doseq [nm header]
+            (when-not (contains? col-by-name nm)
+              (throw (ex-info (str "Unknown column " (pr-str nm) " for " table-name)
+                              {:relatum/error :unknown-column :table table-name
+                               :column nm :known (plan/column-names t)
+                               :line first-body-line}))))
+          (let [last-idx (into {} (map-indexed (fn [i nm] [nm i]) header))
+                col-specs
+                (mapv (fn [idx nm]
+                        (let [c (get col-by-name nm)
+                              kind (get-in c [:type :kind])
+                              shadowed? (not= idx (get last-idx nm))
                               gen? (some? (:generated c))]
                           (cond
-                            gen? {:skip? true :idx idx :col c :name nm}
+                            (or shadowed? gen?)
+                            {:skip? true :idx idx :col c :name nm}
 
                             (= :int kind)
                             (let [vs (long-array n-body)
@@ -684,102 +690,103 @@
                             {:kind :keyword :idx idx :col c :name nm :cache (volatile! {})}
 
                             :else
-                            {:kind kind :idx idx :col c :name nm}))))
-                    (range n-cols)
-                    header)]
-          (loop [bi 0 out (transient [])]
-            (if (< bi n-body)
-              (let [r (+ start-row bi)
-                    line (aget row-line r)
-                    f0 (aget row-off r)
-                    row-map
-                    (loop [ci 0 m (transient {})]
-                      (if (< ci n-cols)
-                        (let [spec (nth col-specs ci)]
-                          (if (:skip? spec)
-                            (recur (unchecked-inc ci) m)
-                            (let [nm (:name spec)
-                                  kind (:kind spec)
-                                  c (:col spec)]
-                              (case kind
-                                :int
-                                (let [^longs st (:status spec)
-                                      s (aget st bi)]
-                                  (cond
-                                    (== s 1) (recur (unchecked-inc ci) (assoc! m nm (aget ^longs (:vals spec) bi)))
-                                    (== s 0) (recur (unchecked-inc ci) m)
-                                    :else
-                                    (let [raw (extract-field text buf ascii? f-start f-end f-flags (+ f0 ci))
-                                          rv (type/read-value (:type c) raw)]
-                                      (if-not (:ok rv)
-                                        (unreadable! table-name c line raw)
-                                        (let [v (:value rv)]
-                                          (recur (unchecked-inc ci) (if (some? v) (assoc! m nm v) m)))))))
+                            {:kind kind :idx idx :col c :name nm})))
+                      (range n-cols)
+                      header)]
+            (loop [bi 0 out (transient [])]
+              (if (< bi n-body)
+                (let [r (+ start-row bi)
+                      line (aget row-line r)
+                      f0 (aget row-off r)
+                      row-map
+                      (loop [ci 0 m (transient {})]
+                        (if (< ci n-cols)
+                          (let [spec (nth col-specs ci)]
+                            (if (:skip? spec)
+                              (recur (unchecked-inc ci) m)
+                              (let [nm (:name spec)
+                                    kind (:kind spec)
+                                    c (:col spec)]
+                                (case kind
+                                  :int
+                                  (let [^longs st (:status spec)
+                                        s (aget st bi)]
+                                    (cond
+                                      (== s 1) (recur (unchecked-inc ci) (assoc! m nm (aget ^longs (:vals spec) bi)))
+                                      (== s 0) (recur (unchecked-inc ci) m)
+                                      :else
+                                      (let [raw (extract-field text buf ascii? f-start f-end f-flags (+ f0 ci))
+                                            rv (type/read-value (:type c) raw)]
+                                        (if-not (:ok rv)
+                                          (unreadable! table-name c line raw)
+                                          (let [v (:value rv)]
+                                            (recur (unchecked-inc ci) (if (some? v) (assoc! m nm v) m)))))))
 
-                                :real
-                                (let [^longs st (:status spec)
-                                      s (aget st bi)]
-                                  (cond
-                                    (== s 1) (recur (unchecked-inc ci) (assoc! m nm (aget ^doubles (:vals spec) bi)))
-                                    (== s 0) (recur (unchecked-inc ci) m)
-                                    :else
-                                    (let [raw (extract-field text buf ascii? f-start f-end f-flags (+ f0 ci))
-                                          rv (type/read-value (:type c) raw)]
-                                      (if-not (:ok rv)
-                                        (unreadable! table-name c line raw)
-                                        (let [v (:value rv)]
-                                          (recur (unchecked-inc ci) (if (some? v) (assoc! m nm v) m)))))))
+                                  :real
+                                  (let [^longs st (:status spec)
+                                        s (aget st bi)]
+                                    (cond
+                                      (== s 1) (recur (unchecked-inc ci) (assoc! m nm (aget ^doubles (:vals spec) bi)))
+                                      (== s 0) (recur (unchecked-inc ci) m)
+                                      :else
+                                      (let [raw (extract-field text buf ascii? f-start f-end f-flags (+ f0 ci))
+                                            rv (type/read-value (:type c) raw)]
+                                        (if-not (:ok rv)
+                                          (unreadable! table-name c line raw)
+                                          (let [v (:value rv)]
+                                            (recur (unchecked-inc ci) (if (some? v) (assoc! m nm v) m)))))))
 
-                                :bool
-                                (let [^longs st (:status spec)
-                                      s (aget st bi)]
-                                  (cond
-                                    (== s 1) (recur (unchecked-inc ci) (assoc! m nm (== 1 (aget ^longs (:vals spec) bi))))
-                                    (== s 0) (recur (unchecked-inc ci) m)
-                                    :else
-                                    (let [raw (extract-field text buf ascii? f-start f-end f-flags (+ f0 ci))
-                                          rv (type/read-value (:type c) raw)]
-                                      (if-not (:ok rv)
-                                        (unreadable! table-name c line raw)
-                                        (let [v (:value rv)]
-                                          (recur (unchecked-inc ci) (if (some? v) (assoc! m nm v) m)))))))
+                                  :bool
+                                  (let [^longs st (:status spec)
+                                        s (aget st bi)]
+                                    (cond
+                                      (== s 1) (recur (unchecked-inc ci) (assoc! m nm (== 1 (aget ^longs (:vals spec) bi))))
+                                      (== s 0) (recur (unchecked-inc ci) m)
+                                      :else
+                                      (let [raw (extract-field text buf ascii? f-start f-end f-flags (+ f0 ci))
+                                            rv (type/read-value (:type c) raw)]
+                                        (if-not (:ok rv)
+                                          (unreadable! table-name c line raw)
+                                          (let [v (:value rv)]
+                                            (recur (unchecked-inc ci) (if (some? v) (assoc! m nm v) m)))))))
 
-                                (:text :varchar)
-                                (let [raw (extract-field text buf ascii? f-start f-end f-flags (+ f0 ci))]
-                                  (recur (unchecked-inc ci) (if (some? raw) (assoc! m nm raw) m)))
+                                  (:text :varchar)
+                                  (let [raw (extract-field text buf ascii? f-start f-end f-flags (+ f0 ci))]
+                                    (recur (unchecked-inc ci) (if (some? raw) (assoc! m nm raw) m)))
 
-                                :keyword
-                                (let [raw (extract-field text buf ascii? f-start f-end f-flags (+ f0 ci))]
-                                  (if (nil? raw)
-                                    (recur (unchecked-inc ci) m)
-                                    (let [cache (:cache spec)
-                                          cached (get @cache raw ::miss)]
-                                      (if (not= cached ::miss)
-                                        (recur (unchecked-inc ci) (if (some? cached) (assoc! m nm cached) m))
-                                        (let [rv (type/read-value (:type c) raw)]
-                                          (if-not (:ok rv)
-                                            (unreadable! table-name c line raw)
-                                            (let [v (:value rv)]
-                                              (vswap! cache assoc raw v)
-                                              (recur (unchecked-inc ci) (if (some? v) (assoc! m nm v) m)))))))))
+                                  :keyword
+                                  (let [raw (extract-field text buf ascii? f-start f-end f-flags (+ f0 ci))]
+                                    (if (nil? raw)
+                                      (recur (unchecked-inc ci) m)
+                                      (let [cache (:cache spec)
+                                            cached (get @cache raw ::miss)]
+                                        (if (not= cached ::miss)
+                                          (recur (unchecked-inc ci) (if (some? cached) (assoc! m nm cached) m))
+                                          (let [rv (type/read-value (:type c) raw)]
+                                            (if-not (:ok rv)
+                                              (unreadable! table-name c line raw)
+                                              (let [v (:value rv)]
+                                                (vswap! cache assoc raw v)
+                                                (recur (unchecked-inc ci) (if (some? v) (assoc! m nm v) m)))))))))
 
-                                ;; :uuid :date :timestamp etc.
-                                (let [raw (extract-field text buf ascii? f-start f-end f-flags (+ f0 ci))]
-                                  (if (nil? raw)
-                                    (recur (unchecked-inc ci) m)
-                                    (let [rv (type/read-value (:type c) raw)]
-                                      (if-not (:ok rv)
-                                        (unreadable! table-name c line raw)
-                                        (let [v (:value rv)]
-                                          (recur (unchecked-inc ci) (if (some? v) (assoc! m nm v) m)))))))))))
-                        (persistent! m)))]
-                (recur (unchecked-inc bi) (conj! out [line row-map])))
-              (persistent! out))))))))
+                                  ;; :uuid :date :timestamp etc.
+                                  (let [raw (extract-field text buf ascii? f-start f-end f-flags (+ f0 ci))]
+                                    (if (nil? raw)
+                                      (recur (unchecked-inc ci) m)
+                                      (let [rv (type/read-value (:type c) raw)]
+                                        (if-not (:ok rv)
+                                          (unreadable! table-name c line raw)
+                                          (let [v (:value rv)]
+                                            (recur (unchecked-inc ci) (if (some? v) (assoc! m nm v) m)))))))))))
+                          (persistent! m)))]
+                  (recur (unchecked-inc bi) (conj! out [line row-map])))
+                (persistent! out)))))))))
 
 (defn- read-lines
   "[line typed-row] pairs for CSV text, each row read by its table's types."
-  [table-name text {:keys [columns separator] :or {separator \,}}]
-  (let [t (table! table-name)]
+  [table-name text {:keys [columns separator]}]
+  (let [separator (or separator \,)
+        t (table! table-name)]
     (if-some [scanned (scan-csv-bytes text separator)]
       (read-lines-fast table-name t text scanned columns)
       (let [lines (parse-lines-slow text separator)
@@ -805,6 +812,15 @@
   ([table-name text] (read-rows table-name text nil))
   ([table-name text opts] (mapv second (read-lines table-name text opts))))
 
+(defn- auto-column
+  "The single :auto :int primary-key column name of table `t`, or nil."
+  [t]
+  (when (= 1 (count (:pk t)))
+    (let [pk (first (:pk t))
+          col (some #(when (= (:name %) pk) %) (:columns t))]
+      (when (and (:auto? col) (= :int (get-in col [:type :kind])))
+        pk))))
+
 (defn insert
   "Insert the rows of CSV text into `table-name`, in one transaction: a bad
   row leaves the database untouched. Each cell is read by its column's type,
@@ -819,11 +835,25 @@
   ([db table-name text] (insert db table-name text nil))
   ([db table-name text opts]
    (let [t (table! table-name)
-         lines (read-lines table-name text opts)]
-     ;; validate each row here, not only in insert-many, so a rejection can
-     ;; name the line it came from; insert-many's own check is then a formality
-     (doseq [[line r] lines] (at-line line #(s/coerce-row t r)))
-     (rc/insert-many db table-name (mapv second lines)))))
+         lines (read-lines table-name text opts)
+         auto-col (auto-column t)
+         rows (if (and auto-col (seq lines))
+                (let [start (delay (rc/next-id db table-name))]
+                  (loop [xs (seq lines) floor 0 out (transient [])]
+                    (if-not xs
+                      (persistent! out)
+                      (let [[line r] (first xs)
+                            r (if (nil? (get r auto-col))
+                                (assoc r auto-col (max @start floor))
+                                r)
+                            coerced (at-line line #(s/coerce-row t r))]
+                        (recur (next xs) (max floor (inc (get coerced auto-col))) (conj! out r))))))
+                (do
+                  ;; validate each row here, not only in insert-many, so a rejection can
+                  ;; name the line it came from; insert-many's own check is then a formality
+                  (doseq [[line r] lines] (at-line line #(s/coerce-row t r)))
+                  (mapv second lines)))]
+     (rc/insert-many db table-name rows))))
 
 (defn- column-label [k]
   (if (keyword? k) (subs (str k) 1) (str k)))

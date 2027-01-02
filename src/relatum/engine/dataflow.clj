@@ -2098,7 +2098,8 @@
           (identical? op contains?)
           (and (= cnt 3)
                (e/const-expr? (nth expr 1))
-               (set? (e/unwrap-const (nth expr 1)))
+               (let [s (e/unwrap-const (nth expr 1))]
+                 (and (set? s) (not (sorted? s))))
                (keyword? (nth expr 2)))
 
           (contains? total-unary-preds op)
@@ -2172,6 +2173,12 @@
 
         :else nil))))
 
+(defn- escape-const
+  "Re-escape a constant value as `[:_ v]` when `e/const-expr?` would not
+   recognize it as a constant (e.g. keywords, vectors, functions)."
+  [v]
+  (if (e/const-expr? v) v [:_ v]))
+
 (defn- rewrite-or-to-contains
   "Rewrite [:or [= :a 1] [= :a 2] ...] -> [contains? #{1 2 ...} :a] when all
    disjuncts test the same column expression against constants."
@@ -2184,7 +2191,7 @@
             (when (= col col0)
               (recur (unchecked-inc i) (into acc s))))
           (if (= 1 (count acc))
-            [= col0 (first acc)]
+            [= col0 (escape-const (first acc))]
             [contains? acc col0]))))))
 
 (defn- fold-const-cmp [expr]
@@ -2508,8 +2515,9 @@
                 (doseq [e exprs]
                   (let [cs (expr-cols e)]
                     (cond
-                      ;; Inner join: predicate solely on right join key(s) -> push to BOTH sides!
+                      ;; Inner join: total predicate solely on right join key(s) -> push to BOTH sides!
                       (and inner?
+                           (total-pred? e)
                            (not (has-implicit-op? e))
                            (not (all-cols? cs))
                            (seq cs)
@@ -2519,22 +2527,14 @@
                         (vswap! push-r conj e)
                         (vswap! push-l conj (subst-col-expr e rk->lk)))
 
-                      ;; Explicit right :select columns: disjoint cols belong solely to left
+                      ;; Explicit right :select columns: total predicates on disjoint cols belong solely to left
                       (and r-explicit
+                           (total-pred? e)
                            (not (has-implicit-op? e))
                            (not (all-cols? cs))
                            (seq cs)
                            (empty? (set/intersection cs r-explicit)))
                       (vswap! push-l conj e)
-
-                      ;; Inner join with explicit right :select: cols subset of right push to right
-                      (and inner?
-                           r-explicit
-                           (not (has-implicit-op? e))
-                           (not (all-cols? cs))
-                           (seq cs)
-                           (set/subset? cs r-explicit))
-                      (vswap! push-r conj e)
 
                       :else
                       (vswap! stay conj e))))
@@ -2704,12 +2704,13 @@
               (same-index? [a b] (= (:index a) (:index b)))
 
               (test->expr [test row-expr const-expr]
-                (case test
-                  := [= row-expr const-expr]
-                  :< [e/< row-expr const-expr]
-                  :> [e/> row-expr const-expr]
-                  :<= [e/<= row-expr const-expr]
-                  :>= [e/>= row-expr const-expr]))
+                (let [c (escape-const const-expr)]
+                  (case test
+                    := [= row-expr c]
+                    :< [e/< row-expr c]
+                    :> [e/> row-expr c]
+                    :<= [e/<= row-expr c]
+                    :>= [e/>= row-expr c])))
 
               (multi-test->or [test row-expr cases]
                 (into [:or] (map #(test->expr test row-expr %)) cases))
@@ -2920,7 +2921,11 @@
   [db query]
   (let [graph (w/get-graph db)
         relvar (r/to-relvar query)
-        steps (if (vector? relvar) (vec relvar) [])
+        materialized? (boolean (contains? (::materialized graph) query))
+        plan-relvar (if materialized?
+                      relvar
+                      (optimize-cold-query graph relvar))
+        steps (if (vector? plan-relvar) (vec plan-relvar) [])
         plans-for (fn [base exprs]
                     (if (seq base)
                       (where-plans graph base exprs)
@@ -2992,7 +2997,7 @@
               (map-indexed vector steps))
         top-shortcut (some :shortcut (rseq step-info))]
     {:query query
-     :materialized (boolean (contains? (::materialized graph) query))
+     :materialized materialized?
      :count-shortcut top-shortcut
      :where entries
      :steps step-info}))
@@ -3038,6 +3043,13 @@
     (filter (fn [entry] (test (key entry) v)))
     m))
 
+(defn- safe-btree-get
+  "Safe `get` on a :btree sorted-map, returning nil on incomparable-key ClassCastException."
+  [m k]
+  (try
+    (get m k)
+    (catch ClassCastException _ nil)))
+
 (defn compile-plan [graph plan]
   (case (:type plan)
     nil (:relvar plan)
@@ -3047,6 +3059,7 @@
           [itype & iexprs] (r/head index)
           row-expr-idx (into {} (map-indexed (fn [i x] [x i])) iexprs)
           u (= :unique itype)
+          btree? (= :btree itype)
           df {:xf (mapcat (fn [x] (vals x)))}
           dfe (if u
                 {:xf (comp (:xf df) (mapcat index-leaf-rows))}
@@ -3076,7 +3089,7 @@
                             ;; walk takes the core function: given the engine's
                             ;; own >= it scanned from the start and stopped at the
                             ;; first key below the bound, returning nothing
-                            (let [subseq-fn (if (= :btree itype)
+                            (let [subseq-fn (if btree?
                                                 #(subseq %1 core-test %3)
                                                 hash-index-range-iterable)
                                     e (first const-exprs)
@@ -3090,13 +3103,20 @@
                                    (v i)
                                    :post
                                    (fnil conj [])
-                                   [test row-expr e]))))]
+                                   [test row-expr (escape-const e)]))))]
                     (->>
                       (case test
-                        := (case card
-                             1 (let [e (first const-exprs)]
-                                 {:xf (mapcat (fn [m] (nxt (m e))))})
-                             {:xf (mapcat (fn [m] (eduction (mapcat (comp nxt m)) const-exprs)))})
+                        := (if btree?
+                             (case card
+                               1 (let [e (first const-exprs)]
+                                   (-> (assoc (v i) :xf (mapcat (fn [m] (nxt (safe-btree-get m e)))))
+                                       (update :post (fnil conj []) [= row-expr (escape-const e)])))
+                               (-> (assoc (v i) :xf (mapcat (fn [m] (eduction (mapcat (fn [k] (nxt (safe-btree-get m k)))) const-exprs))))
+                                   (update :post (fnil conj []) [contains? const-exprs row-expr])))
+                             (case card
+                               1 (let [e (first const-exprs)]
+                                   {:xf (mapcat (fn [m] (nxt (m e))))})
+                               {:xf (mapcat (fn [m] (eduction (mapcat (comp nxt m)) const-exprs)))}))
                         :< (case card
                              1 (st e/< <))
                         :> (case card
@@ -3110,7 +3130,12 @@
                 m))
             v
             key)
-          xf (apply comp (map :xf walks))
+          btree-multi-eq? (and btree?
+                               (boolean (some (fn [[_ vs]] (> (count vs) 1)) (get key :=))))
+          xf (let [base-xf (apply comp (map :xf walks))]
+               (if btree-multi-eq?
+                 (comp base-xf (distinct))
+                 base-xf))
           post-exprs (mapcat :post walks)
           exprs (concat exprs post-exprs)
           id (get-id graph index)
@@ -3206,11 +3231,11 @@
         matching (filter
                    (fn [idx]
                      (let [[itype & exprs] (r/head idx)]
-                       (and (#{:hash :btree :unique} itype)
+                       (and (#{:hash :unique} itype)
                             (= (vec cols) (vec exprs))
                             (some? (get-node graph idx)))))
                    indexes)
-        rank (fn [idx] (case (r/head-operator idx) :unique 0 :hash 1 :btree 2 3))]
+        rank (fn [idx] (case (r/head-operator idx) :unique 0 :hash 1 2))]
     (first (sort-by rank matching))))
 
 (defn- where-count-shape [left]
@@ -3251,7 +3276,7 @@
                 plan-ok? (and (= :lookup (:type plan))
                               (empty? (:exprs plan))
                               idx
-                              (#{:hash :btree :unique} itype)
+                              (#{:hash :unique} itype)
                               (some? (get-node graph idx))
                               (seq prefix-exprs)
                               ;; For materialized shortcuts, require table-backed
@@ -4039,34 +4064,59 @@
         (when (some? bid)
           [bid btype bdepth])))))
 
-(defn- lookup-from-direct-index [graph idx-id itype depth cval]
+(defn- lookup-from-direct-index [graph idx-id itype depth col cval]
   (when-some [mem (:mem (get graph idx-id))]
-    (when-some [hit (get mem cval)]
-      (if (= 1 depth)
-        (if (identical? :unique itype)
-          (index-leaf-rows hit)
-          hit)
-        (if (identical? :unique itype)
-          (enumerate-unique-rows hit (dec depth))
-          (enumerate-nested-map-of-sets hit (dec depth)))))))
+    (if (identical? :btree itype)
+      (when-some [hit (safe-btree-get mem cval)]
+        (let [rows (if (= 1 depth)
+                     hit
+                     (enumerate-nested-map-of-sets hit (dec depth)))
+              col-fn (e/row-fn col)]
+          (not-empty (filterv #(= (col-fn %) cval) rows))))
+      (when-some [hit (get mem cval)]
+        (if (= 1 depth)
+          (if (identical? :unique itype)
+            (index-leaf-rows hit)
+            hit)
+          (if (identical? :unique itype)
+            (enumerate-unique-rows hit (dec depth))
+            (enumerate-nested-map-of-sets hit (dec depth))))))))
 
-(defn- lookup-set-from-direct-index [graph idx-id itype depth cset]
+(defn- lookup-set-from-direct-index [graph idx-id itype depth col cset]
   (when-some [mem (:mem (get graph idx-id))]
-    (let [out (transient [])]
-      (reduce (fn [acc v]
-                (if-some [hit (get mem v)]
-                  (let [rows (if (= 1 depth)
-                               (if (identical? :unique itype)
-                                 (index-leaf-rows hit)
-                                 hit)
-                               (if (identical? :unique itype)
-                                 (enumerate-unique-rows hit (dec depth))
-                                 (enumerate-nested-map-of-sets hit (dec depth))))]
-                    (reduce conj! acc rows))
-                  acc))
-              out
-              cset)
-      (persistent! out))))
+    (if (identical? :btree itype)
+      (let [col-fn (e/row-fn col)
+            out (transient #{})]
+        (reduce (fn [acc v]
+                  (if-some [hit (safe-btree-get mem v)]
+                    (let [rows (if (= 1 depth)
+                                 hit
+                                 (enumerate-nested-map-of-sets hit (dec depth)))]
+                      (reduce (fn [a r]
+                                (if (contains? cset (col-fn r))
+                                  (conj! a r)
+                                  a))
+                              acc
+                              rows))
+                    acc))
+                out
+                cset)
+        (not-empty (persistent! out)))
+      (let [out (transient [])]
+        (reduce (fn [acc v]
+                  (if-some [hit (get mem v)]
+                    (let [rows (if (= 1 depth)
+                                 (if (identical? :unique itype)
+                                   (index-leaf-rows hit)
+                                   hit)
+                                 (if (identical? :unique itype)
+                                   (enumerate-unique-rows hit (dec depth))
+                                   (enumerate-nested-map-of-sets hit (dec depth))))]
+                      (reduce conj! acc rows))
+                    acc))
+                out
+                cset)
+        (persistent! out)))))
 
 (defn- apply-direct-step
   "Apply one pure read-only pipeline step to `rows`, returning transformed rows
@@ -4135,7 +4185,10 @@
         (let [tk (nth step0 1)
               nsteps (count query)]
           (if (= 1 nsteps)
-            (get db tk)
+            (let [raw-table (get db tk)]
+              (if (or (empty? raw-table) (set? raw-table))
+                raw-table
+                (set raw-table)))
             (let [s1 (nth query 1)]
               (if-not (vector? s1)
                 ::no-direct
@@ -4143,7 +4196,10 @@
                       graph (gg db)
                       raw-table (get db tk)
                       graph-synced? (and (seq graph)
-                                         (identical? (get graph tk) raw-table))]
+                                         (identical? (get graph tk) raw-table))
+                      raw-table (if (or (empty? raw-table) (set? raw-table))
+                                  raw-table
+                                  (set raw-table))]
                   (if (or (= :where op1) (= :where* op1))
                     ;; Fast path for [:from :t] [:where ...] ...
                     (let [exprs (subvec s1 1)]
@@ -4168,7 +4224,7 @@
                                               cval (if ac? (e/unwrap-const a) (e/unwrap-const b))]
                                           (if-some [[idx-id itype depth]
                                                     (find-direct-eq-index graph tk col)]
-                                            (lookup-from-direct-index graph idx-id itype depth cval)
+                                            (lookup-from-direct-index graph idx-id itype depth col cval)
                                             (filter-rows-fast exprs raw-table)))
                                         (filter-rows-fast exprs raw-table)))
 
@@ -4181,7 +4237,7 @@
                                           col (nth e0 2)]
                                       (if-some [[idx-id itype depth]
                                                 (find-direct-eq-index graph tk col)]
-                                        (lookup-set-from-direct-index graph idx-id itype depth cset)
+                                        (lookup-set-from-direct-index graph idx-id itype depth col cset)
                                         (filter-rows-fast exprs raw-table)))
 
                                     ;; General index plan (e.g. btree range)

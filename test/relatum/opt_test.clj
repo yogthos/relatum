@@ -338,3 +338,87 @@
           (is (some? ex) (str label " should throw"))
           (is (some? npe-ex) (str label " cause chain should contain [:? hint, got: " (ex-message ex)))
           (is (= [+ :a 1] (:expr (ex-data npe-ex)))))))))
+
+(deftest escaped-constants-in-or-rewrite-and-multi-index-fallback
+  (let [db (-> (rel/transact {}
+                             {:jobs [{:id 1 :status :active :v [1 2]}
+                                     {:id 2 :status :done :v [3 4]}
+                                     {:id 3 :status :paused :v [1 2]}]})
+               (rel/mat [[:from :jobs] [:unique :id]])
+               (rel/mat [[:from :jobs] [:hash :status]]))]
+    (testing "duplicate escaped keyword in :or re-escapes constant"
+      (let [q [[:from :jobs] [:where [:or [= :status [:_ :active]] [= :status [:_ :active]]]]]]
+        (is (= #{1} (set (map :id (rel/q db q)))))
+        (is (= #{1} (set (map :id (rel/q (rel/mat db q) q)))))))
+
+    (testing "duplicate escaped vector in :or re-escapes constant"
+      (let [q [[:from :jobs] [:where [:or [= :v [:_ [1 2]]] [= :v [:_ [1 2]]]]]]]
+        (is (= #{1 3} (set (map :id (rel/q db q)))))
+        (is (= #{1 3} (set (map :id (rel/q (rel/mat db q) q)))))))
+
+    (testing "multi-index race fallback preserves escaped constants in residual post-filter"
+      (let [q1 [[:from :jobs] [:where [= :id 1] [:or [= :status [:_ :active]] [= :status [:_ :done]]]]]
+            q2 [[:from :jobs] [:where [= :id 3] [:or [= :status [:_ :active]] [= :status [:_ :done]]]]]]
+        (is (= #{1} (set (map :id (rel/q db q1)))))
+        (is (= #{1} (set (map :id (rel/q (rel/mat db q1) q1)))))
+        (is (nil? (rel/q db q2)))
+        (is (nil? (rel/q (rel/mat db q2) q2)))))))
+
+(deftest join-pushdown-soundness-non-total-and-right-select-missing-key
+  (testing "non-total predicate over inner join does not crash on nullable FK"
+    (let [db (rel/transact {} {:orders [{:id 1 :cid 10} {:id 2 :cid nil}]
+                               :custs [{:rid 10 :name "a"}]})
+          q1 [[:from :orders]
+              [:join [[:from :custs]] {:cid :rid}]
+              [:where [> [+ :cid 1] 5]]]
+          q2 [[:from :orders]
+              [:join [[:from :custs]] {:cid :rid}]
+              [:where [> [+ :rid 1] 5]]]]
+      (is (= #{{:id 1 :cid 10 :rid 10 :name "a"}} (set (rel/q db q1))))
+      (is (= (set (rel/q (rel/mat db q1) q1)) (set (rel/q db q1))))
+      (is (= #{{:id 1 :cid 10 :rid 10 :name "a"}} (set (rel/q db q2))))
+      (is (= (set (rel/q (rel/mat db q2) q2)) (set (rel/q db q2))))))
+
+  (testing "non-total predicate over inner join with explicit right :select does not crash on non-joining row"
+    (let [db (rel/transact {} {:l [{:id 1 :k 10 :x 10} {:id 2 :k 99 :x nil}]
+                               :r [{:k 10 :b 1}]})
+          q [[:from :l]
+             [:join [[:from :r] [:select :k :b]] {:k :k}]
+             [:where [> [+ :x 1] 5]]]]
+      (is (= #{{:id 1 :k 10 :x 10 :b 1}} (set (rel/q db q))))
+      (is (= (set (rel/q (rel/mat db q) q)) (set (rel/q db q))))))
+
+  (testing "right-side :select omitting a key preserves left-side value via (conj l r)"
+    (let [db (rel/transact {} {:l [{:id 1 :b 10}]
+                               :r [{:id 1}]})
+          q [[:from :l]
+             [:join [[:from :r] [:select :id :b]] {:id :id}]
+             [:where [= :b 10]]]]
+      (is (= #{{:id 1 :b 10}} (set (rel/q db q))))
+      (is (= #{{:id 1 :b 10}} (set (rel/q (rel/mat db q) q)))))))
+
+(deftest sorted-set-not-reordered-before-type-guard
+  (let [db (rel/transact {} {:t [{:id 1 :x 2} {:id 2 :x "str"} {:id 3 :x nil}]})
+        q [[:from :t] [:where [number? :x] [contains? (sorted-set 1 2 3) :x]]]
+        opt (dataflow/optimize-cold-query (dataflow/gg db) q)
+        preds (subvec (nth opt 1) 1)]
+    (is (= [number? :x] (nth preds 0)))
+    (is (= #{{:id 1 :x 2}} (set (rel/q db q))))
+    (is (= #{{:id 1 :x 2}} (set (rel/q (rel/mat db q) q))))))
+
+(deftest plain-map-vector-table-deduplicates-in-direct-cold-q
+  (let [db {:t [{:id 1 :k "a"} {:id 1 :k "a"} {:id 2 :k "b"}]}]
+    (testing "1-step [:from :t] deduplicates plain vector table"
+      (let [q [[:from :t]]]
+        (is (= 2 (count (rel/q db q))))
+        (is (= (set (rel/q (rel/mat db q) q)) (set (rel/q db q))))))
+
+    (testing "filtered cold query deduplicates plain vector table"
+      (let [q [[:from :t] [:where [= :k "a"]]]]
+        (is (= 1 (count (rel/q db q))))
+        (is (= (set (rel/q (rel/mat db q) q)) (set (rel/q db q))))))
+
+    (testing "pipelined :sort-limit deduplicates plain vector table"
+      (let [q [[:from :t] [:sort-limit 2 [:id :asc]]]]
+        (is (= 2 (count (rel/q db q))))
+        (is (= #{1 2} (set (map :id (rel/q db q)))))))))

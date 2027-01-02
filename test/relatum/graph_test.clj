@@ -444,3 +444,123 @@
     (let [bip (g/graph (for [i (range 5) j (range 5 10)] {:src i :dst j}))]
       (is (= 0 (g/triangle-count bip)))
       (is (= [] (g/triangles bip))))))
+
+;; ── PR #8 / PR #9 regression tests ─────────────────────────────────────
+
+(deftest rejects-out-of-range-integer-node-ids-and-interns-mixed-graphs
+  (testing "dense integer graphs reject huge and BigInt node IDs with :node-out-of-range"
+    (doseq [v [Long/MAX_VALUE
+               (bit-shift-left 1 60)
+               (dec (bit-shift-left 1 32))
+               2147483646
+               100000000000000000000N]]
+      (let [err (try (g/graph [{:src 0 :dst v}]) nil (catch Throwable t (ex-data t)))]
+        (is (= :node-out-of-range (:relatum/error err)) (pr-str v))
+        (is (= :dst (:which err)) (pr-str v))
+        (is (= v (:node err)) (pr-str v))))
+    (let [err (try (g/graph [{:src 2147483646 :dst 0}]) nil (catch Throwable t (ex-data t)))]
+      (is (= :node-out-of-range (:relatum/error err)))
+      (is (= :src (:which err)))
+      (is (= 2147483646 (:node err)))))
+  (testing "mixed-type graphs with large positive integers intern cleanly"
+    (let [gr (g/graph [{:src 9000000000000000000 :dst :a}])]
+      (is (= 2 (g/n-nodes gr)))
+      (is (g/has-edge? gr 9000000000000000000 :a)))))
+
+(deftest closeness-sampled-approximates-unsampled-nodes
+  ;; On K10 with :sample 3, every node (sampled and unsampled) should get 1.0
+  (let [k10 (g/graph (for [i (range 10) j (range (inc i) 10)] {:src i :dst j}))
+        res (g/closeness k10 :sample 3)]
+    (is (= 10 (count res)))
+    (is (every? #(< (Math/abs (- 1.0 (:centrality %))) 1e-12) res))))
+
+(deftest strided-sampling-covers-full-node-range
+  (testing "closeness with sample > nn/2 covers trailing components"
+    ;; 5 disjoint edges (0-1) (2-3) (4-5) (6-7) (8-9)
+    (let [gr (g/graph [{:src 0 :dst 1} {:src 2 :dst 3} {:src 4 :dst 5}
+                       {:src 6 :dst 7} {:src 8 :dst 9}])
+          res (g/closeness gr :sample 6)]
+      (is (every? #(pos? (:centrality %)) res))))
+  (testing "betweenness with sample > nn/2 covers trailing component"
+    ;; Two disjoint paths: 0-1-2-3-4-5-6 and 7-8-9
+    (let [gr (g/graph [{:src 0 :dst 1} {:src 1 :dst 2} {:src 2 :dst 3}
+                       {:src 3 :dst 4} {:src 4 :dst 5} {:src 5 :dst 6}
+                       {:src 7 :dst 8} {:src 8 :dst 9}])
+          m (into {} (map (juxt :node :centrality)) (g/betweenness gr :sample 7))]
+      (is (pos? (m 8))))))
+
+(deftest pagerank-negative-odd-iters-returns-uniform
+  (let [gr (g/graph [{:src 0 :dst 1} {:src 1 :dst 2} {:src 2 :dst 0}])]
+    (doseq [it [-1 -3]]
+      (let [res (g/pagerank gr :iters it)]
+        (is (= 3 (count res)))
+        (is (every? #(< (Math/abs (- (/ 1.0 3.0) (:rank %))) 1e-12) res)
+            (str "iters=" it))))))
+
+(deftest betweenness-deep-ladder-no-overflow-and-exact-brandes
+  (testing "exact Brandes on diamond (undirected 4-cycle)"
+    (let [gr (g/graph [{:src 0 :dst 1} {:src 0 :dst 2} {:src 1 :dst 3} {:src 2 :dst 3}])
+          m (into {} (map (juxt :node :centrality)) (g/betweenness gr))]
+      (doseq [n [0 1 2 3]]
+        (is (< (Math/abs (- 0.5 (m n))) 1e-12)))))
+  (testing "1030-layer 2-wide ladder has finite non-NaN betweenness"
+    (let [edges (for [k (range 1029)
+                      [u v] [[(* 2 k) (* 2 (inc k))]
+                             [(* 2 k) (inc (* 2 (inc k)))]
+                             [(inc (* 2 k)) (* 2 (inc k))]
+                             [(inc (* 2 k)) (inc (* 2 (inc k)))]]]
+                  {:src u :dst v})
+          ladder (g/graph edges)
+          res (g/betweenness ladder :sample 4)]
+      (is (= 2060 (count res)))
+      (is (every? (fn [{:keys [centrality]}]
+                    (and (not (Double/isNaN centrality))
+                         (not (Double/isInfinite centrality))
+                         (>= centrality 0.0)))
+                  res))
+      (is (some #(pos? (:centrality %)) res)))))
+
+(deftest louvain-self-loop-empty-community-move
+  ;; 4-edge graph where node 1 has a self-loop and must leave {1,7,8} into its own singleton
+  (let [gr (g/graph [{:src 8 :dst 7} {:src 1 :dst 8} {:src 1 :dst 1} {:src 2 :dst 0}])
+        comms (into {} (map (juxt :node :community)) (g/louvain gr))]
+    (is (= (comms 0) (comms 2)))
+    (is (= (comms 7) (comms 8)))
+    (is (not= (comms 1) (comms 7)))
+    (is (not= (comms 1) (comms 0)))))
+
+(deftest dijkstra-and-shortest-path-overflow-to-inf
+  (let [gr (g/graph [{:src 0 :dst 1 :weight 1e308}
+                     {:src 1 :dst 2 :weight 1e308}
+                     {:src 3 :dst 4 :weight 1.0}])
+        d (into {} (map (juxt :node :distance)) (g/dijkstra gr 0))
+        sp (g/shortest-path gr 0 2)]
+    (is (= 0.0 (d 0)))
+    (is (= 1e308 (d 1)))
+    (is (and (some? (d 2)) (Double/isInfinite (d 2))))
+    (is (nil? (d 3)))
+    (is (nil? (d 4)))
+    (is (= [0 1 2] (:path sp)))
+    (is (and (some? (:distance sp)) (Double/isInfinite (:distance sp))))
+    (is (nil? (g/shortest-path gr 0 3)))))
+
+(deftest closeness-wasserman-faust-disconnected
+  ;; Isolated pair (0-1) + 5-node star (2 connected to 3,4,5,6); nn = 7
+  ;; WF(0) = (1/6) * (1/1) = 1/6; WF(2) = (4/6) * (4/4) = 4/6
+  (let [gr (g/graph [{:src 0 :dst 1}
+                     {:src 2 :dst 3} {:src 2 :dst 4} {:src 2 :dst 5} {:src 2 :dst 6}])
+        m (into {} (map (juxt :node :centrality)) (g/closeness gr))]
+    (is (< (Math/abs (- (/ 1.0 6.0) (m 0))) 1e-12))
+    (is (< (Math/abs (- (/ 4.0 6.0) (m 2))) 1e-12))
+    (is (< (m 0) (m 2)))))
+
+(deftest graph-of-nil-weight-and-string-keys
+  (testing "{:weight nil} builds an unweighted graph"
+    (let [db (rel/transact {} [:insert :Follows {:src :a :dst :b :weight 5.0}])
+          gr (g/graph-of db :Follows {:weight nil})]
+      (is (nil? (.weights gr)))
+      (is (= #{[:b 1.0]} (set (g/neighbors gr :a))))))
+  (testing "string column keys work without ClassCastException"
+    (let [db (rel/transact {} [:insert :StrEdges {"src" :a "dst" :b "w" 3.5}])
+          gr (g/graph-of db :StrEdges {:src "src" :dst "dst" :weight "w"})]
+      (is (= #{[:b 3.5]} (set (g/neighbors gr :a)))))))
