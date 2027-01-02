@@ -598,3 +598,60 @@
                           (:db (nth snapshots (rng (count snapshots))))
                           after)]
             (recur (inc step) next-db snapshots)))))))
+
+(deftest btree-equality-counts-lookups-incomparable-and-or-dedup
+  (let [rows [{:id 1 :x 1 :y 10}
+              {:id 2 :x 1.0 :y 10}
+              {:id 3 :x 2 :y 20}]
+        db (-> (rel/transact {} {:nums rows})
+               (rel/mat [[:from :nums] [:btree :x]]))
+        db-comp (-> (rel/transact {} {:nums rows})
+                    (rel/mat [[:from :nums] [:btree :x :y]]))]
+    (testing "count shortcuts are excluded for :btree (:where and :group)"
+      (let [q-where [[:from :nums] [:where [= :x 1]] [:agg [] [:n count]]]
+            q-group [[:from :nums] [:agg [:x] [:n count]]]]
+        (is (nil? (:count-shortcut (rel/explain db q-where))))
+        (is (nil? (:count-shortcut (rel/explain db q-group))))
+        (is (= [{:n 1}] (vec (rel/q db q-where))))
+        (is (= #{{:x 1 :n 1} {:x 1.0 :n 1} {:x 2 :n 1}} (set (rel/q db q-group))))
+        (let [dbm (-> db (rel/mat q-where) (rel/mat q-group))]
+          (is (= [{:n 1}] (vec (rel/q dbm q-where))))
+          (is (= #{{:x 1 :n 1} {:x 1.0 :n 1} {:x 2 :n 1}} (set (rel/q dbm q-group))))
+          (let [dbm2 (rel/transact dbm [:insert :nums {:id 4 :x 1.0 :y 10}])]
+            (is (= [{:n 1}] (vec (rel/q dbm2 q-where))))
+            (is (= #{{:x 1 :n 1} {:x 1.0 :n 2} {:x 2 :n 1}} (set (rel/q dbm2 q-group))))
+            (let [dbm3 (rel/transact dbm2 [:insert :nums {:id 5 :x 1 :y 10}])]
+              (is (= [{:n 2}] (vec (rel/q dbm3 q-where))))
+              (is (= #{{:x 1 :n 2} {:x 1.0 :n 2} {:x 2 :n 1}} (set (rel/q dbm3 q-group)))))))))
+
+    (testing "direct cold :btree equality, incomparable keys, and :or dedup"
+      (is (= #{{:id 1 :x 1 :y 10}} (set (rel/q db [[:from :nums] [:where [= :x 1]]]))))
+      (is (= #{{:id 2 :x 1.0 :y 10}} (set (rel/q db [[:from :nums] [:where [= :x 1.0]]]))))
+      (is (nil? (rel/q db [[:from :nums] [:where [= :x "str"]]])))
+      (let [or-res (rel/q db [[:from :nums] [:where [:or [= :x 1] [= :x 1.0]]]])]
+        (is (= 2 (count or-res)))
+        (is (= #{{:id 1 :x 1 :y 10} {:id 2 :x 1.0 :y 10}} (set or-res))))
+      (is (= #{{:id 1 :x 1 :y 10}}
+             (set (rel/q db [[:from :nums] [:where [:or [= :x "str"] [= :x 1]]]])))))
+
+    (testing "multi-clause compile-plan path on :btree (single and composite)"
+      (is (= #{{:id 1 :x 1 :y 10}} (set (rel/q db [[:from :nums] [:where [= :x 1] [> :id 0]]]))))
+      (is (nil? (rel/q db [[:from :nums] [:where [= :x "str"] [> :id 0]]])))
+      (let [or-res (rel/q db [[:from :nums] [:where [:or [= :x 1] [= :x 1.0]] [> :id 0]]])]
+        (is (= 2 (count or-res)))
+        (is (= #{{:id 1 :x 1 :y 10} {:id 2 :x 1.0 :y 10}} (set or-res))))
+      (is (= #{{:id 1 :x 1 :y 10}} (set (rel/q db-comp [[:from :nums] [:where [= :x 1] [= :y 10]]]))))
+      (is (nil? (rel/q db-comp [[:from :nums] [:where [= :x "str"] [= :y 10]]]))))))
+
+(deftest explain-aligns-with-optimize-cold-query
+  (let [db (rel/mat base-db [[:from :emp] [:hash :dept]])
+        q [[:from :emp] [:select :id :dept] [:where [= :dept "eng"]]]
+        ex (rel/explain db q)]
+    (is (= q (:query ex)))
+    (is (false? (:materialized ex)))
+    (is (= :lookup (get-in ex [:where 0 :type])))
+    (is (= [[:from :emp] [:hash :dept]] (get-in ex [:where 0 :index])))
+    (is (false? (rel/materialized? db q)) "explain remains read-only")
+    (let [ex-mat (rel/explain (rel/mat db q) q)]
+      (is (= q (:query ex-mat)))
+      (is (true? (:materialized ex-mat))))))

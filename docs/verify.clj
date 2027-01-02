@@ -774,13 +774,22 @@
   (check "graphs: has-edge?" [(g/has-edge? gr :a :b) (g/has-edge? gr :c :a)] [true false])
   (check "graphs: topsort" (mapv :node (g/topsort gr)) [:a :b :c])
   (check "graphs: triangle-count" (g/triangle-count gr) 1)
-  (check "graphs: triangles" (count (g/triangles gr)) 1)
+  (check "graphs: triangles"
+         (let [ts (g/triangles gr)]
+           [(count ts) (every? #(and (contains? % :a) (contains? % :b) (contains? % :c)) ts)])
+         [1 true])
   (check "graphs: mst total weight" (reduce + (map :weight (g/mst gr))) 3.0)
   (check "graphs: louvain covers nodes" (set (map :node (g/louvain gr))) #{:a :b :c})
   (check "graphs: clustering-coefficient"
          (every? #(<= 0.0 (:coefficient %) 1.0) (g/clustering-coefficient gr)) true)
-  (check "graphs: betweenness covers nodes" (set (map :node (g/betweenness gr))) #{:a :b :c})
-  (check "graphs: closeness covers nodes" (set (map :node (g/closeness gr))) #{:a :b :c}))
+  (check "graphs: betweenness covers nodes and :centrality"
+         (let [bs (g/betweenness gr)]
+           [(set (map :node bs)) (every? #(number? (:centrality %)) bs)])
+         [#{:a :b :c} true])
+  (check "graphs: closeness covers nodes and :centrality"
+         (let [cs (g/closeness gr)]
+           [(set (map :node cs)) (every? #(number? (:centrality %)) cs)])
+         [#{:a :b :c} true]))
 
 ;; ---- queries.md: :or-of-equalities index lookup -------------------------
 

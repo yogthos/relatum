@@ -27,10 +27,11 @@ first-seen order and decoded on the way out. This is why keywords, uuids,
 and strings work as nodes without any per-node hashing during traversal.
 
 Construction validates each edge and throws ex-info (`:relatum/error`
-`:missing-endpoint`, `:negative-node`, or `:bad-weight`) rather than
-building broken topology: both endpoints must be present, integer endpoints
-are ids and so must be nonnegative, and weights must be finite and
-nonnegative (Dijkstra does not terminate on negative cycles).
+`:missing-endpoint`, `:negative-node`, `:node-out-of-range`, or `:bad-weight`)
+rather than building broken topology: both endpoints must be present, integer
+endpoints are ids and so must be nonnegative (and at most `2147483645` on
+all-integer dense graphs), and weights must be finite and nonnegative
+(Dijkstra does not terminate on negative cycles).
 
 ```clojure
 (let [gr (g/graph [{:src :a :dst :b} {:src :b :dst :c}])]
@@ -99,25 +100,31 @@ default to 1.0. Dijkstra runs over the weights:
 ## PageRank, components, and analytics
 
 ```clojure
-(g/pagerank gr :iters 30 :tol 1e-6) ;; {:node n :rank r}, ranks sum to ~1
-(g/page-rank gr 30 0.85)            ;; positional form
-(g/connected-components gr)         ;; {:node n :component rep}
-(g/topsort gr)                      ;; {:node n :order i} topological order (throws :graph-cycle on cycles)
-(g/louvain gr)                      ;; {:node n :community id} modularity communities
-(g/clustering-coefficient gr)       ;; {:node n :coefficient c} in [0, 1]
-(g/betweenness gr :sample 64)       ;; {:node n :betweenness b} Brandes centrality
-(g/closeness gr :sample 64)         ;; {:node n :closeness c} harmonic/closeness centrality
-(g/mst gr)                          ;; Kruskal minimum spanning forest edge maps
-(g/triangle-count gr)               ;; exact undirected triangle count (LFTJ)
-(g/triangles gr)                    ;; sequence of [u v w] triangle triples
+(g/pagerank gr :iters 30 :tol 1e-6) ;; {:node n :rank r}, ranks sum to ~1 (directed)
+(g/page-rank gr 30 0.85)            ;; positional form (directed)
+(g/connected-components gr)         ;; {:node n :component rep} (undirected, unweighted)
+(g/topsort gr)                      ;; {:node n :order i} topological order (directed; throws :graph-cycle on cycles)
+(g/louvain gr)                      ;; {:node n :community id} Pass-1 modularity optimization (undirected, unweighted)
+(g/clustering-coefficient gr)       ;; {:node n :coefficient c} in [0, 1] (undirected, unweighted)
+(g/betweenness gr :sample 64)       ;; {:node n :centrality c} Brandes centrality (undirected, unweighted)
+(g/closeness gr :sample 64)         ;; {:node n :centrality c} Wasserman-Faust closeness (undirected, unweighted)
+(g/mst gr)                          ;; Kruskal minimum spanning forest edge maps (undirected, weighted)
+(g/triangle-count gr)               ;; exact undirected triangle count (LFTJ, undirected, unweighted)
+(g/triangles gr)                    ;; [{:a n1 :b n2 :c n3} ...] undirected triangle maps (undirected, unweighted)
 ```
 
 CSR construction, traversals (`bfs`, `dfs`, `dijkstra`, `shortest-path`),
 `has-edge?`, PageRank, connected components, and the community/centrality/MST/
 triangle kernels all run in `jolt.native` regions directly over the flat CSR
-arrays. Reverse CSR adjacency is built lazily on first demand. `connected-components`
-treats edges as undirected (native BFS flood fill) and reports each component by
-its lowest-id member, decoded to its node value.
+arrays. Reverse CSR adjacency is built lazily on first demand.
+`connected-components`, `louvain` (Pass-1 modularity optimization),
+`clustering-coefficient`, `betweenness`, `closeness` (Wasserman-Faust
+closeness, with Eppstein-Wang pivot approximation when `:sample k` is passed),
+`triangle-count`, and `triangles` operate on the undirected, unweighted view of
+the graph; `mst` operates on the undirected weighted view; and `bfs`, `dfs`,
+`dijkstra`, `shortest-path`, `pagerank`, and `topsort` follow directed edges.
+`connected-components` runs a native BFS flood fill and reports each component
+by its lowest-id member, decoded to its node value.
 
 ## Transacting results back
 

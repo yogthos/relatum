@@ -24,6 +24,7 @@
   (:refer-clojure :exclude [filter group-by])
   (:require [clojure.core :as clj]
             [jolt.native :as jn :refer [native defnative]]
+            [relatum.engine.expr :as expr]
             [relatum.schema :as schema]))
 
 (def ^:const CHUNK-SIZE 1024)
@@ -43,6 +44,10 @@
 (def ^:private FIXNUM-MIN -1152921504606846976)
 (def ^:private FIXNUM-MAX  1152921504606846975)
 
+;; IEEE 754 double exact integer bounds (-2^53 .. 2^53)
+(def ^:private EXACT-DOUBLE-INT-MIN -9007199254740992)
+(def ^:private EXACT-DOUBLE-INT-MAX  9007199254740992)
+
 (def ^:private DENSE-GROUP-LIMIT 65536)
 
 (def ^:private dummy-longs (long-array 1))
@@ -59,13 +64,31 @@
       (not (zero? (bit-and (aget null-bits w) (bit-shift-left 1 b)))))))
 
 (defnative hash-i64 [x]
-  ;; Overflow-free 30-bit mixing: max product (2^30-1) * 3266489917 < 2^62 < 2^63-1.
-  (let [h0 (bit-xor x (unsigned-bit-shift-right x 30))
-        h1 (* (bit-and h0 1073741823) 2246822519)
-        h2 (bit-xor h1 (unsigned-bit-shift-right h1 16))
-        h3 (* (bit-and h2 1073741823) 3266489917)
-        h4 (bit-xor h3 (unsigned-bit-shift-right h3 15))]
-    (bit-and h4 2147483647)))
+  ;; Overflow-free 64-bit mixing: mix low 30 bits and high 31 bits independently
+  ;; with distinct odd 31-bit constants (< 2^31). Max product < 2^62 < 2^63 - 1.
+  (let [lo (bit-and x 1073741823)
+        hi (bit-xor (bit-and (unsigned-bit-shift-right x 30) 2147483647)
+                    (unsigned-bit-shift-right x 61))
+        a  (* (bit-xor lo 613566757) 1597334677)
+        b  (* (bit-xor hi 1431655765) 1812433253)
+        m0 (bit-xor a b)
+        m1 (bit-xor m0 (unsigned-bit-shift-right m0 30))
+        m2 (* (bit-and m1 1073741823) 1640531527)
+        m3 (bit-xor m2 (unsigned-bit-shift-right m2 16))]
+    (bit-and m3 2147483647)))
+
+(defnative hash-i64-2 [x]
+  ;; Independent second 64-bit hash for HLL rank estimation (distinct odd 31-bit multipliers).
+  (let [lo (bit-and x 1073741823)
+        hi (bit-xor (bit-and (unsigned-bit-shift-right x 30) 2147483647)
+                    (unsigned-bit-shift-right x 61))
+        a  (* (bit-xor lo 739150243) 1327217885)
+        b  (* (bit-xor hi 1717986917) 1971047981)
+        m0 (bit-xor a b)
+        m1 (bit-xor m0 (unsigned-bit-shift-right m0 30))
+        m2 (* (bit-and m1 1073741823) 1103515245)
+        m3 (bit-xor m2 (unsigned-bit-shift-right m2 16))]
+    (bit-and m3 2147483647)))
 
 (defnative cmp-long [op a b]
   (if (= op 0)
@@ -190,32 +213,35 @@
 
 (defn- build-real-zonemaps-native!
   [^long n ^doubles data ^longs null-bits ^long has-nulls
-   ^doubles zm-min ^doubles zm-max ^doubles zm-sum ^longs zm-cnt]
+   ^doubles zm-min ^doubles zm-max ^doubles zm-sum ^longs zm-cnt ^longs zm-has-nan]
   (native [^long n ^doubles data ^longs null-bits ^long has-nulls
-           ^doubles zm-min ^doubles zm-max ^doubles zm-sum ^longs zm-cnt]
+           ^doubles zm-min ^doubles zm-max ^doubles zm-sum ^longs zm-cnt ^longs zm-has-nan]
     (let [n-chunks (quot (+ n 1023) 1024)]
       (loop [c 0]
         (when (< c n-chunks)
           (let [start (bit-shift-left c 10)
                 end-raw (+ start 1024)
                 end (if (< end-raw n) end-raw n)]
-            (loop [i start cnt 0 s 0.0 mn 0.0 mx 0.0 has 0]
+            (loop [i start cnt 0 s 0.0 mn 0.0 mx 0.0 has 0 hnan 0]
               (if (< i end)
                 (if (valid-row? null-bits has-nulls i)
                   (let [v (aget data i)
                         ns (+ s v)]
-                    (if (zero? has)
-                      (recur (inc i) (inc cnt) ns v v 1)
-                      (recur (inc i) (inc cnt) ns
-                             (if (< v mn) v mn)
-                             (if (> v mx) v mx)
-                             1)))
-                  (recur (inc i) cnt s mn mx has))
+                    (if (not (= v v))
+                      (recur (inc i) (inc cnt) ns mn mx has 1)
+                      (if (zero? has)
+                        (recur (inc i) (inc cnt) ns v v 1 hnan)
+                        (recur (inc i) (inc cnt) ns
+                               (if (< v mn) v mn)
+                               (if (> v mx) v mx)
+                               1 hnan))))
+                  (recur (inc i) cnt s mn mx has hnan))
                 (do
                   (aset zm-cnt c cnt)
-                  (aset zm-min c mn)
-                  (aset zm-max c mx)
-                  (aset zm-sum c s)))))
+                  (aset zm-min c (if (zero? has) s mn))
+                  (aset zm-max c (if (zero? has) s mx))
+                  (aset zm-sum c s)
+                  (aset zm-has-nan c hnan)))))
           (recur (inc c))))
       n-chunks)))
 
@@ -240,24 +266,33 @@
                 zcnt (aget zm-cnt c)]
             (aset seg-offs c out-pos)
             (if (zero? zcnt)
-              (do
-                (aset seg-flags c 0)
-                (recur (inc c) out-pos total))
+              (if (= op 1)
+                (do
+                  (aset seg-flags c 1)
+                  (recur (inc c) out-pos (+ total clen)))
+                (do
+                  (aset seg-flags c 0)
+                  (recur (inc c) out-pos total)))
               (let [mn (aget zm-min c)
                     mx (aget zm-max c)]
-                (if (zm-long-none? op mn mx rhs)
+                (if (and (or (not= op 1) (= zcnt clen))
+                         (zm-long-none? op mn mx rhs))
                   (do
                     (aset seg-flags c 0)
                     (recur (inc c) out-pos total))
-                  (if (and (= zcnt clen) (zm-long-all? op mn mx rhs))
+                  (if (and (or (= op 1) (= zcnt clen))
+                           (zm-long-all? op mn mx rhs))
                     (do
                       (aset seg-flags c 1)
                       (recur (inc c) out-pos (+ total clen)))
                     (let [new-pos
                           (loop [i start pos out-pos]
                             (if (< i end)
-                              (if (and (valid-row? null-bits has-nulls i)
-                                       (cmp-long op (aget data i) rhs))
+                              (if (if (= op 1)
+                                    (or (not (valid-row? null-bits has-nulls i))
+                                        (not= (aget data i) rhs))
+                                    (and (valid-row? null-bits has-nulls i)
+                                         (cmp-long op (aget data i) rhs)))
                                 (do
                                   (aset indices pos i)
                                   (recur (inc i) (inc pos)))
@@ -281,11 +316,11 @@
 
 (defn- filter-double-morsel-native!
   [^long op ^long n ^doubles data ^longs null-bits ^long has-nulls
-   ^doubles zm-min ^doubles zm-max ^longs zm-cnt ^double rhs
+   ^doubles zm-min ^doubles zm-max ^longs zm-cnt ^longs zm-has-nan ^double rhs
    ^longs seg-flags ^longs seg-offs ^longs indices]
   (native ^{:specialize [op]}
     [^long op ^long n ^doubles data ^longs null-bits ^long has-nulls
-     ^doubles zm-min ^doubles zm-max ^longs zm-cnt ^double rhs
+     ^doubles zm-min ^doubles zm-max ^longs zm-cnt ^longs zm-has-nan ^double rhs
      ^longs seg-flags ^longs seg-offs ^longs indices]
     (let [n-chunks (quot (+ n 1023) 1024)]
       (loop [c 0 out-pos 0 total 0]
@@ -297,24 +332,36 @@
                 zcnt (aget zm-cnt c)]
             (aset seg-offs c out-pos)
             (if (zero? zcnt)
-              (do
-                (aset seg-flags c 0)
-                (recur (inc c) out-pos total))
+              (if (= op 1)
+                (do
+                  (aset seg-flags c 1)
+                  (recur (inc c) out-pos (+ total clen)))
+                (do
+                  (aset seg-flags c 0)
+                  (recur (inc c) out-pos total)))
               (let [mn (aget zm-min c)
-                    mx (aget zm-max c)]
-                (if (zm-double-none? op mn mx rhs)
+                    mx (aget zm-max c)
+                    no-nan (zero? (aget zm-has-nan c))]
+                (if (and no-nan
+                         (or (not= op 1) (= zcnt clen))
+                         (zm-double-none? op mn mx rhs))
                   (do
                     (aset seg-flags c 0)
                     (recur (inc c) out-pos total))
-                  (if (and (= zcnt clen) (zm-double-all? op mn mx rhs))
+                  (if (and no-nan
+                           (or (= op 1) (= zcnt clen))
+                           (zm-double-all? op mn mx rhs))
                     (do
                       (aset seg-flags c 1)
                       (recur (inc c) out-pos (+ total clen)))
                     (let [new-pos
                           (loop [i start pos out-pos]
                             (if (< i end)
-                              (if (and (valid-row? null-bits has-nulls i)
-                                       (cmp-double op (aget data i) rhs))
+                              (if (if (= op 1)
+                                    (or (not (valid-row? null-bits has-nulls i))
+                                        (not= (aget data i) rhs))
+                                    (and (valid-row? null-bits has-nulls i)
+                                         (cmp-double op (aget data i) rhs)))
                                 (do
                                   (aset indices pos i)
                                   (recur (inc i) (inc pos)))
@@ -363,16 +410,34 @@
                 (recur (inc c) out-pos total))
               (let [zcnt (aget zm-cnt c)]
                 (if (zero? zcnt)
-                  (do
-                    (aset out-flags c 0)
-                    (recur (inc c) out-pos total))
+                  (if (= op 1)
+                    ;; All-null chunk matches OP-NE -> keep input morsel unchanged!
+                    (if (= fl 1)
+                      (do
+                        (aset out-flags c 1)
+                        (recur (inc c) out-pos (+ total clen)))
+                      (let [s (aget in-offs c)
+                            e (aget in-offs (inc c))
+                            new-pos (loop [k s p out-pos]
+                                      (if (< k e)
+                                        (do
+                                          (aset out-indices p (aget in-indices k))
+                                          (recur (inc k) (inc p)))
+                                        p))]
+                        (aset out-flags c 2)
+                        (recur (inc c) new-pos (+ total (- e s)))))
+                    (do
+                      (aset out-flags c 0)
+                      (recur (inc c) out-pos total)))
                   (let [mn (aget zm-min c)
                         mx (aget zm-max c)]
-                    (if (zm-long-none? op mn mx rhs)
+                    (if (and (or (not= op 1) (= zcnt clen))
+                             (zm-long-none? op mn mx rhs))
                       (do
                         (aset out-flags c 0)
                         (recur (inc c) out-pos total))
-                      (if (and (= zcnt clen) (zm-long-all? op mn mx rhs))
+                      (if (and (or (= op 1) (= zcnt clen))
+                               (zm-long-all? op mn mx rhs))
                         ;; Predicate holds for every row in chunk -> keep input morsel!
                         (if (= fl 1)
                           (do
@@ -392,8 +457,11 @@
                         (if (= fl 1)
                           (let [new-pos (loop [i start p out-pos]
                                           (if (< i end)
-                                            (if (and (valid-row? null-bits has-nulls i)
-                                                     (cmp-long op (aget data i) rhs))
+                                            (if (if (= op 1)
+                                                  (or (not (valid-row? null-bits has-nulls i))
+                                                      (not= (aget data i) rhs))
+                                                  (and (valid-row? null-bits has-nulls i)
+                                                       (cmp-long op (aget data i) rhs)))
                                               (do
                                                 (aset out-indices p i)
                                                 (recur (inc i) (inc p)))
@@ -410,8 +478,11 @@
                                 new-pos (loop [k s p out-pos]
                                           (if (< k e)
                                             (let [idx (aget in-indices k)]
-                                              (if (and (valid-row? null-bits has-nulls idx)
-                                                       (cmp-long op (aget data idx) rhs))
+                                              (if (if (= op 1)
+                                                    (or (not (valid-row? null-bits has-nulls idx))
+                                                        (not= (aget data idx) rhs))
+                                                    (and (valid-row? null-bits has-nulls idx)
+                                                         (cmp-long op (aget data idx) rhs)))
                                                 (do
                                                   (aset out-indices p idx)
                                                   (recur (inc k) (inc p)))
@@ -427,12 +498,12 @@
 
 (defn- refine-double-morsel-native!
   [^long op ^long n ^doubles data ^longs null-bits ^long has-nulls
-   ^doubles zm-min ^doubles zm-max ^longs zm-cnt ^double rhs
+   ^doubles zm-min ^doubles zm-max ^longs zm-cnt ^longs zm-has-nan ^double rhs
    ^longs in-flags ^longs in-offs ^longs in-indices
    ^longs out-flags ^longs out-offs ^longs out-indices]
   (native ^{:specialize [op]}
     [^long op ^long n ^doubles data ^longs null-bits ^long has-nulls
-     ^doubles zm-min ^doubles zm-max ^longs zm-cnt ^double rhs
+     ^doubles zm-min ^doubles zm-max ^longs zm-cnt ^longs zm-has-nan ^double rhs
      ^longs in-flags ^longs in-offs ^longs in-indices
      ^longs out-flags ^longs out-offs ^longs out-indices]
     (let [n-chunks (quot (+ n 1023) 1024)]
@@ -450,16 +521,36 @@
                 (recur (inc c) out-pos total))
               (let [zcnt (aget zm-cnt c)]
                 (if (zero? zcnt)
-                  (do
-                    (aset out-flags c 0)
-                    (recur (inc c) out-pos total))
+                  (if (= op 1)
+                    (if (= fl 1)
+                      (do
+                        (aset out-flags c 1)
+                        (recur (inc c) out-pos (+ total clen)))
+                      (let [s (aget in-offs c)
+                            e (aget in-offs (inc c))
+                            new-pos (loop [k s p out-pos]
+                                      (if (< k e)
+                                        (do
+                                          (aset out-indices p (aget in-indices k))
+                                          (recur (inc k) (inc p)))
+                                        p))]
+                        (aset out-flags c 2)
+                        (recur (inc c) new-pos (+ total (- e s)))))
+                    (do
+                      (aset out-flags c 0)
+                      (recur (inc c) out-pos total)))
                   (let [mn (aget zm-min c)
-                        mx (aget zm-max c)]
-                    (if (zm-double-none? op mn mx rhs)
+                        mx (aget zm-max c)
+                        no-nan (zero? (aget zm-has-nan c))]
+                    (if (and no-nan
+                             (or (not= op 1) (= zcnt clen))
+                             (zm-double-none? op mn mx rhs))
                       (do
                         (aset out-flags c 0)
                         (recur (inc c) out-pos total))
-                      (if (and (= zcnt clen) (zm-double-all? op mn mx rhs))
+                      (if (and no-nan
+                               (or (= op 1) (= zcnt clen))
+                               (zm-double-all? op mn mx rhs))
                         (if (= fl 1)
                           (do
                             (aset out-flags c 1)
@@ -477,8 +568,11 @@
                         (if (= fl 1)
                           (let [new-pos (loop [i start p out-pos]
                                           (if (< i end)
-                                            (if (and (valid-row? null-bits has-nulls i)
-                                                     (cmp-double op (aget data i) rhs))
+                                            (if (if (= op 1)
+                                                  (or (not (valid-row? null-bits has-nulls i))
+                                                      (not= (aget data i) rhs))
+                                                  (and (valid-row? null-bits has-nulls i)
+                                                       (cmp-double op (aget data i) rhs)))
                                               (do
                                                 (aset out-indices p i)
                                                 (recur (inc i) (inc p)))
@@ -495,8 +589,11 @@
                                 new-pos (loop [k s p out-pos]
                                           (if (< k e)
                                             (let [idx (aget in-indices k)]
-                                              (if (and (valid-row? null-bits has-nulls idx)
-                                                       (cmp-double op (aget data idx) rhs))
+                                              (if (if (= op 1)
+                                                    (or (not (valid-row? null-bits has-nulls idx))
+                                                        (not= (aget data idx) rhs))
+                                                    (and (valid-row? null-bits has-nulls idx)
+                                                         (cmp-double op (aget data idx) rhs)))
                                                 (do
                                                   (aset out-indices p idx)
                                                   (recur (inc k) (inc p)))
@@ -794,13 +891,14 @@
       (aget out 0))))
 
 (defn- agg-double-rowsel-native!
-  "Compute count into out-cnt[0] and [sum, min, max] into out-d (length 3)."
+  "Compute count into out-cnt[0] and [sum, min, max] into out-d (length 3).
+   Propagates NaN order-independently across sum/min/max on both fl=1 and fl=2 paths."
   [^long n ^doubles data ^longs null-bits ^long has-nulls
-   ^doubles zm-min ^doubles zm-max ^doubles zm-sum ^longs zm-cnt
+   ^doubles zm-min ^doubles zm-max ^doubles zm-sum ^longs zm-cnt ^longs zm-has-nan
    ^long use-sel ^longs seg-flags ^longs seg-offs ^longs indices
    ^longs out-cnt ^doubles out-d]
   (native [^long n ^doubles data ^longs null-bits ^long has-nulls
-           ^doubles zm-min ^doubles zm-max ^doubles zm-sum ^longs zm-cnt
+           ^doubles zm-min ^doubles zm-max ^doubles zm-sum ^longs zm-cnt ^longs zm-has-nan
            ^long use-sel ^longs seg-flags ^longs seg-offs ^longs indices
            ^longs out-cnt ^doubles out-d]
     (aset out-cnt 0 0)
@@ -820,14 +918,18 @@
                 (if (= fl 1)
                   (let [zc (aget zm-cnt c)]
                     (when (pos? zc)
-                      (let [zmn (aget zm-min c)
-                            zmx (aget zm-max c)]
+                      (let [zsum (aget zm-sum c)
+                            hnan (not (zero? (aget zm-has-nan c)))
+                            zmn (if hnan zsum (aget zm-min c))
+                            zmx (if hnan zsum (aget zm-max c))]
                         (aset out-cnt 0 (+ cnt0 zc))
-                        (aset out-d 0 (+ s0 (aget zm-sum c)))
+                        (aset out-d 0 (+ s0 zsum))
                         (if (zero? has0)
                           (do (aset out-d 1 zmn) (aset out-d 2 zmx))
-                          (do (when (< zmn mn0) (aset out-d 1 zmn))
-                              (when (> zmx mx0) (aset out-d 2 zmx)))))))
+                          (do (when (and (= mn0 mn0) (or (not (= zmn zmn)) (< zmn mn0)))
+                                (aset out-d 1 zmn))
+                              (when (and (= mx0 mx0) (or (not (= zmx zmx)) (> zmx mx0)))
+                                (aset out-d 2 zmx)))))))
                   (let [st (aget seg-offs c)
                         en (aget seg-offs (inc c))]
                     (loop [k st c2 cnt0 s2 s0 mn2 mn0 mx2 mx0 h2 has0]
@@ -839,8 +941,8 @@
                               (if (zero? h2)
                                 (recur (inc k) (inc c2) ns v v 1)
                                 (recur (inc k) (inc c2) ns
-                                       (if (< v mn2) v mn2)
-                                       (if (> v mx2) v mx2)
+                                       (if (not (= mn2 mn2)) mn2 (if (or (not (= v v)) (< v mn2)) v mn2))
+                                       (if (not (= mx2 mx2)) mx2 (if (or (not (= v v)) (> v mx2)) v mx2))
                                        1)))
                             (recur (inc k) c2 s2 mn2 mx2 h2)))
                         (do (aset out-cnt 0 c2)
@@ -902,6 +1004,43 @@
                       (let [idx (aget indices k)
                             g (if (valid-row? g-nb g-hn idx) (- (aget gids idx) g-off) null-gid)]
                         (aset row-cnt g (inc (aget row-cnt g))))
+                      (recur (inc k))))))))
+          (recur (inc c))))
+      n)))
+
+(defn- groupby-dense-nonnull-count-native!
+  "Count non-null rows of a :dict/:bool value column per dense group ID."
+  [^long n ^longs gids ^longs g-nb ^long g-hn ^long g-off ^long null-gid
+   ^longs v-nb ^long v-hn
+   ^long use-sel ^longs seg-flags ^longs seg-offs ^longs indices
+   ^longs vcnt]
+  (native [^long n ^longs gids ^longs g-nb ^long g-hn ^long g-off ^long null-gid
+           ^longs v-nb ^long v-hn
+           ^long use-sel ^longs seg-flags ^longs seg-offs ^longs indices
+           ^longs vcnt]
+    (let [n-chunks (quot (+ n 1023) 1024)]
+      (loop [c 0]
+        (when (< c n-chunks)
+          (let [fl (if (zero? use-sel) 1 (aget seg-flags c))]
+            (when (not (zero? fl))
+              (if (= fl 1)
+                (let [start (bit-shift-left c 10)
+                      end-raw (+ start 1024)
+                      end (if (< end-raw n) end-raw n)]
+                  (loop [i start]
+                    (when (< i end)
+                      (when (valid-row? v-nb v-hn i)
+                        (let [g (if (valid-row? g-nb g-hn i) (- (aget gids i) g-off) null-gid)]
+                          (aset vcnt g (inc (aget vcnt g)))))
+                      (recur (inc i)))))
+                (let [st (aget seg-offs c)
+                      en (aget seg-offs (inc c))]
+                  (loop [k st]
+                    (when (< k en)
+                      (let [idx (aget indices k)]
+                        (when (valid-row? v-nb v-hn idx)
+                          (let [g (if (valid-row? g-nb g-hn idx) (- (aget gids idx) g-off) null-gid)]
+                            (aset vcnt g (inc (aget vcnt g))))))
                       (recur (inc k))))))))
           (recur (inc c))))
       n)))
@@ -1136,9 +1275,17 @@
         hsize))))
 
 (defnative topk-double-worse? [desc a-val a-row b-val b-row]
-  (if (zero? desc)
-    (or (> a-val b-val) (and (= a-val b-val) (> a-row b-row)))
-    (or (< a-val b-val) (and (= a-val b-val) (> a-row b-row)))))
+  (let [a-nan (not (= a-val a-val))
+        b-nan (not (= b-val b-val))]
+    (if a-nan
+      (if b-nan
+        (> a-row b-row)
+        (zero? desc))
+      (if b-nan
+        (not (zero? desc))
+        (if (zero? desc)
+          (or (> a-val b-val) (and (= a-val b-val) (> a-row b-row)))
+          (or (< a-val b-val) (and (= a-val b-val) (> a-row b-row))))))))
 
 (defnative topk-double-sift-down! [desc sz hvals hrows k r]
   (loop [i 0]
@@ -1190,11 +1337,11 @@
 
 (defn- topk-double-native!
   [^long n ^doubles data ^longs null-bits ^long has-nulls
-   ^doubles zm-min ^doubles zm-max ^longs zm-cnt
+   ^doubles zm-min ^doubles zm-max ^longs zm-cnt ^longs zm-has-nan
    ^long use-sel ^longs seg-flags ^longs seg-offs ^longs indices
    ^long cap ^long desc ^longs out-rows]
   (native [^long n ^doubles data ^longs null-bits ^long has-nulls
-           ^doubles zm-min ^doubles zm-max ^longs zm-cnt
+           ^doubles zm-min ^doubles zm-max ^longs zm-cnt ^longs zm-has-nan
            ^long use-sel ^longs seg-flags ^longs seg-offs ^longs indices
            ^long cap ^long desc ^longs out-rows]
     (if (<= cap 0)
@@ -1208,11 +1355,13 @@
                 (let [fl (if (zero? use-sel) 1 (aget seg-flags c))]
                   (if (or (zero? fl) (zero? (aget zm-cnt c)))
                     (recur (inc c) sz)
-                    (let [skip? (if (= sz cap)
+                    (let [skip? (if (and (= sz cap) (zero? (aget zm-has-nan c)))
                                   (let [bound (aget hvals 0)]
-                                    (if (zero? desc)
-                                      (> (aget zm-min c) bound)
-                                      (< (aget zm-max c) bound)))
+                                    (if (not (= bound bound))
+                                      false
+                                      (if (zero? desc)
+                                        (> (aget zm-min c) bound)
+                                        (< (aget zm-max c) bound))))
                                   false)]
                       (if skip?
                         (recur (inc c) sz)
@@ -1360,13 +1509,13 @@
                       (when (valid-row? null-bits has-nulls i)
                         (let [v (aget data i)
                               h1 (hash-i64 v)
-                              h2 (hash-i64 (bit-xor v 982451653))
+                              h2 (hash-i64-2 v)
                               reg (bit-and h1 4095)
                               rem1 (bit-and (unsigned-bit-shift-right h1 12) 262143)
                               ;; 18 bits from h1 + 30 bits from h2 = 48 bits
                               rho (if (zero? rem1)
-                                    (+ 19 (clz-30 h2))
-                                    (inc (- (clz-30 (bit-shift-left rem1 12)) 0)))]
+                                    (+ 19 (clz-30 (bit-and h2 1073741823)))
+                                    (inc (clz-30 (bit-shift-left rem1 12))))]
                           (when (> rho (aget regs reg))
                             (aset regs reg rho))))
                       (recur (inc i)))))
@@ -1378,11 +1527,11 @@
                         (when (valid-row? null-bits has-nulls idx)
                           (let [v (aget data idx)
                                 h1 (hash-i64 v)
-                                h2 (hash-i64 (bit-xor v 982451653))
+                                h2 (hash-i64-2 v)
                                 reg (bit-and h1 4095)
                                 rem1 (bit-and (unsigned-bit-shift-right h1 12) 262143)
                                 rho (if (zero? rem1)
-                                      (+ 19 (clz-30 h2))
+                                      (+ 19 (clz-30 (bit-and h2 1073741823)))
                                       (inc (clz-30 (bit-shift-left rem1 12))))]
                             (when (> rho (aget regs reg))
                               (aset regs reg rho)))))
@@ -1627,12 +1776,14 @@
           zm-min (double-array (max 1 n-chunks))
           zm-max (double-array (max 1 n-chunks))
           zm-sum (double-array (max 1 n-chunks))
-          zm-cnt (long-array (max 1 n-chunks))]
+          zm-cnt (long-array (max 1 n-chunks))
+          zm-has-nan (long-array (max 1 n-chunks))]
       (when (pos? n)
-        (build-real-zonemaps-native! n arr nb-arg hn-flag zm-min zm-max zm-sum zm-cnt))
+        (build-real-zonemaps-native! n arr nb-arg hn-flag zm-min zm-max zm-sum zm-cnt zm-has-nan))
       {:name col :kind :real :n n :n-chunks n-chunks
        :data arr :null-bits nb-arg :has-nulls? hn?
-       :zm-min zm-min :zm-max zm-max :zm-sum zm-sum :zm-cnt zm-cnt})))
+       :zm-min zm-min :zm-max zm-max :zm-sum zm-sum :zm-cnt zm-cnt
+       :zm-has-nan zm-has-nan})))
 
 (defn- build-bool-column [col rows]
   (let [n (count rows)
@@ -1640,14 +1791,18 @@
         arr (long-array n)
         words (long (max 1 (quot (+ n 31) 32)))
         nb (long-array words)
-        has-nulls (volatile! false)]
+        has-nulls (volatile! false)
+        seen (volatile! 0)]
     (dotimes [i n]
       (let [v (get (nth rows i) col)]
         (if (nil? v)
           (do (aset arr i -1) (vreset! has-nulls true))
           (do (aset arr i (if v 1 0))
+              (vswap! seen bit-or (if v 2 1))
               (set-valid-bit! nb i)))))
-    (let [hn? @has-nulls
+    (let [s (long @seen)
+          distinct-count (+ (bit-and s 1) (unsigned-bit-shift-right s 1))
+          hn? @has-nulls
           nb-arg (if hn? nb dummy-longs)
           hn-flag (if hn? 1 0)
           zm-min (long-array (max 1 n-chunks))
@@ -1659,7 +1814,8 @@
       {:name col :kind :bool :n n :n-chunks n-chunks
        :data arr :null-bits nb-arg :has-nulls? hn?
        :zm-min zm-min :zm-max zm-max :zm-cnt zm-cnt
-       :val->code {false 0 true 1} :code->val [false true] :card 2})))
+       :val->code {false 0 true 1} :code->val [false true] :card 2
+       :distinct-count distinct-count})))
 
 (defn- build-dict-column [col rows]
   (let [n (count rows)
@@ -1723,14 +1879,11 @@
    (let [row-vec (if (vector? rows) rows (vec rows))
          n (count row-vec)
          n-chunks (long (quot (+ n 1023) 1024))
-         col-names (if (seq col-types)
-                     (vec (distinct (concat (keys col-types)
-                                            (when (pos? n) (keys (nth row-vec 0))))))
-                     (let [ks (transient #{})]
-                       (dotimes [i (min n 64)]
-                         (doseq [k (keys (nth row-vec i))]
-                           (conj! ks k)))
-                       (vec (persistent! ks))))
+         col-names (let [ks (transient (if (seq col-types) (set (keys col-types)) #{}))]
+                     (dotimes [i n]
+                       (doseq [k (keys (nth row-vec i))]
+                         (conj! ks k)))
+                     (vec (persistent! ks)))
          cols (reduce (fn [m col]
                         (let [kind (or (get col-types col)
                                        (infer-col-kind row-vec col))
@@ -1750,6 +1903,7 @@
       :columns cols})))
 
 (defonce ^:private columnize-cache (atom {}))
+(def ^:private COLUMNIZE-CACHE-MAX 64)
 
 (defn columnize
   "Build or retrieve a cached columnar snapshot of `table-name` from Relatum `db`.
@@ -1762,13 +1916,15 @@
   ([db table-name] (columnize db table-name nil))
   ([db table-name opts]
    (let [sort-col (:sort-by opts)
-         cache-key (if sort-col [table-name sort-col] table-name)
+         cache-key [table-name sort-col]
          table-set (get db table-name)
+         tschema (schema/table table-name)
          cached (get @columnize-cache cache-key)]
-     (if (and cached (identical? (:source cached) table-set))
+     (if (and cached
+              (identical? (:source cached) table-set)
+              (= (:schema cached) tschema))
        (:table cached)
-       (let [tschema (schema/table table-name)
-             col-types (when tschema
+       (let [col-types (when tschema
                          (into {}
                                (map (fn [c] [(:name c) (ddl-kind->col-kind (get-in c [:type :kind]))]))
                                (:columns tschema)))
@@ -1776,7 +1932,13 @@
                     (vec (sort-by sort-col (or table-set [])))
                     (or table-set []))
              ct (assoc (columnize-rows rows col-types) :table table-name)]
-         (swap! columnize-cache assoc cache-key {:source table-set :table ct})
+         (swap! columnize-cache
+                (fn [m]
+                  (let [m (if (and (>= (count m) COLUMNIZE-CACHE-MAX)
+                                   (not (contains? m cache-key)))
+                            (dissoc m (first (keys m)))
+                            m)]
+                    (assoc m cache-key {:source table-set :schema tschema :table ct}))))
          ct)))))
 
 (defn clear-cache!
@@ -1831,10 +1993,13 @@
                     [(list 'aget s 'i) k])
                   (do (vreset! ok? false) nil))
 
-                (number? x)
-                (if (and (integer? x) (or (< x FIXNUM-MIN) (> x FIXNUM-MAX)))
+                (integer? x)
+                (if (or (< x FIXNUM-MIN) (> x FIXNUM-MAX))
                   (do (vreset! ok? false) nil)
                   (param-sym! x))
+
+                (float? x)
+                (param-sym! x)
 
                 (and (vector? x) (= 3 (count x)))
                 (if-some [op-sym (get jit-arith-ops (nth x 0))]
@@ -1842,7 +2007,9 @@
                         [b kb] (compile-num (nth x 2))]
                     (when @ok?
                       (if (= op-sym '/)
-                        [(list '/ (list 'double a) (list 'double b)) :real]
+                        (if (and (= ka :int) (= kb :int))
+                          (do (vreset! ok? false) nil)
+                          [(list '/ (list 'double a) (list 'double b)) :real])
                         (if (or (= op-sym 'quot) (= op-sym 'rem))
                           (if (and (= ka :int) (= kb :int))
                             [(list op-sym a b) :int]
@@ -1878,10 +2045,12 @@
                           [a ka] (compile-num (nth x 1))
                           [b kb] (compile-num (nth x 2))]
                       (when @ok?
-                        (let [rk (if (or (= ka :real) (= kb :real)) :real :int)
-                              a' (if (and (= rk :real) (= ka :int)) (list 'double a) a)
-                              b' (if (and (= rk :real) (= kb :int)) (list 'double b) b)]
-                          (list op-sym a' b'))))
+                        (if (and (or (= op-sym '=) (= op-sym 'not=)) (not= ka kb))
+                          (do (vreset! ok? false) nil)
+                          (let [rk (if (or (= ka :real) (= kb :real)) :real :int)
+                                a' (if (and (= rk :real) (= ka :int)) (list 'double a) a)
+                                b' (if (and (= rk :real) (= kb :int)) (list 'double b) b)]
+                            (list op-sym a' b')))))
 
                     :else
                     (do (vreset! ok? false) nil)))
@@ -1949,17 +2118,19 @@
                           f)
                         (catch Throwable _ nil))))]
         (when kfn
-          (let [n (long (:n ct))
-                n-chunks (long (:n-chunks ct))
-                seg-flags (long-array (max 1 n-chunks))
-                seg-offs (long-array (inc (max 1 n-chunks)))
-                indices (long-array (max 1 n))
-                col-arrs (mapv #(:data (get (:columns ct) (:col %))) cols)
-                p-vals (mapv #(nth % 2) params)
-                total (long (apply kfn n seg-flags seg-offs indices (concat col-arrs p-vals)))]
-            {:n n :n-chunks n-chunks
-             :seg-flags seg-flags :seg-offs seg-offs :indices indices
-             :count total}))))))
+          (try
+            (let [n (long (:n ct))
+                  n-chunks (long (:n-chunks ct))
+                  seg-flags (long-array (max 1 n-chunks))
+                  seg-offs (long-array (inc (max 1 n-chunks)))
+                  indices (long-array (max 1 n))
+                  col-arrs (mapv #(:data (get (:columns ct) (:col %))) cols)
+                  p-vals (mapv #(nth % 2) params)
+                  total (long (apply kfn n seg-flags seg-offs indices (concat col-arrs p-vals)))]
+              {:n n :n-chunks n-chunks
+               :seg-flags seg-flags :seg-offs seg-offs :indices indices
+               :count total})
+            (catch Throwable _ nil)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Morsel selection (rowsel) construction & filter API
@@ -1994,36 +2165,109 @@
   {OP-EQ OP-EQ OP-NE OP-NE OP-LT OP-GT OP-LE OP-GE OP-GT OP-LT OP-GE OP-LE})
 
 (defn- build-rowsel-from-pred
-  "Build a rowsel from a Clojure row predicate (fallback for :obj or arbitrary fns)."
-  [ct pred]
+  "Build a rowsel from a Clojure row predicate (fallback for :obj or arbitrary fns).
+   When `in-sel` is non-nil, only evaluates `pred` on rows selected by `in-sel`
+   (skipping SEG-NONE chunks and scanning only `in-indices` on SEG-MIX chunks)."
+  ([ct pred] (build-rowsel-from-pred ct nil pred))
+  ([ct in-sel pred]
+   (if (and in-sel (zero? (long (:count in-sel))))
+     (empty-rowsel ct)
+     (let [n (long (:n ct))
+           rows (:rows ct)
+           n-chunks (long (:n-chunks ct))
+           seg-flags (long-array (max 1 n-chunks))
+           seg-offs (long-array (inc (max 1 n-chunks)))
+           indices (long-array (max 1 n))
+           in-sf ^longs (when in-sel (:seg-flags in-sel))
+           in-so ^longs (when in-sel (:seg-offs in-sel))
+           in-idx ^longs (when in-sel (:indices in-sel))]
+       (loop [c 0 out-pos 0 total 0]
+         (if (< c n-chunks)
+           (let [start (bit-shift-left c 10)
+                 end (min (+ start 1024) n)
+                 clen (- end start)
+                 fl (if in-sel (aget in-sf c) SEG-ALL)]
+             (aset seg-offs c out-pos)
+             (cond
+               (= fl SEG-NONE)
+               (do (aset seg-flags c SEG-NONE)
+                   (recur (unchecked-inc c) out-pos total))
+
+               (= fl SEG-ALL)
+               (let [np (loop [i start p out-pos]
+                          (if (< i end)
+                            (if (pred (nth rows i))
+                              (do (aset indices p i) (recur (unchecked-inc i) (unchecked-inc p)))
+                              (recur (unchecked-inc i) p))
+                            p))
+                     matched (- np out-pos)]
+                 (cond
+                   (zero? matched) (do (aset seg-flags c SEG-NONE) (recur (unchecked-inc c) out-pos total))
+                   (= matched clen) (do (aset seg-flags c SEG-ALL) (recur (unchecked-inc c) out-pos (+ total clen)))
+                   :else (do (aset seg-flags c SEG-MIX) (recur (unchecked-inc c) np (+ total matched)))))
+
+               :else
+               (let [s (aget in-so c)
+                     e (aget in-so (unchecked-inc c))
+                     np (loop [k s p out-pos]
+                          (if (< k e)
+                            (let [i (aget in-idx k)]
+                              (if (pred (nth rows i))
+                                (do (aset indices p i) (recur (unchecked-inc k) (unchecked-inc p)))
+                                (recur (unchecked-inc k) p)))
+                            p))
+                     matched (- np out-pos)]
+                 (cond
+                   (zero? matched) (do (aset seg-flags c SEG-NONE) (recur (unchecked-inc c) out-pos total))
+                   (= matched clen) (do (aset seg-flags c SEG-ALL) (recur (unchecked-inc c) out-pos (+ total clen)))
+                   :else (do (aset seg-flags c SEG-MIX) (recur (unchecked-inc c) np (+ total matched)))))))
+           (do
+             (aset seg-offs n-chunks out-pos)
+             {:n n :n-chunks n-chunks
+              :seg-flags seg-flags :seg-offs seg-offs :indices indices
+              :count total})))))))
+
+(defn- not-rowsel [ct sel]
   (let [n (long (:n ct))
-        rows (:rows ct)
         n-chunks (long (:n-chunks ct))
-        seg-flags (long-array (max 1 n-chunks))
-        seg-offs (long-array (inc (max 1 n-chunks)))
-        indices (long-array (max 1 n))]
-    (loop [c 0 out-pos 0 total 0]
-      (if (< c n-chunks)
-        (let [start (bit-shift-left c 10)
-              end (min (+ start 1024) n)
-              clen (- end start)]
-          (aset seg-offs c out-pos)
-          (let [np (loop [i start p out-pos]
-                     (if (< i end)
-                       (if (pred (nth rows i))
-                         (do (aset indices p i) (recur (unchecked-inc i) (unchecked-inc p)))
-                         (recur (unchecked-inc i) p))
-                       p))
-                matched (- np out-pos)]
-            (cond
-              (zero? matched) (do (aset seg-flags c SEG-NONE) (recur (unchecked-inc c) out-pos total))
-              (= matched clen) (do (aset seg-flags c SEG-ALL) (recur (unchecked-inc c) out-pos (+ total clen)))
-              :else (do (aset seg-flags c SEG-MIX) (recur (unchecked-inc c) np (+ total matched))))))
-        (do
-          (aset seg-offs n-chunks out-pos)
-          {:n n :n-chunks n-chunks
-           :seg-flags seg-flags :seg-offs seg-offs :indices indices
-           :count total})))))
+        of (long-array (max 1 n-chunks))
+        oo (long-array (inc (max 1 n-chunks)))
+        oi (long-array (max 1 n))
+        tot (rowsel-not-native! n (:seg-flags sel) (:seg-offs sel) (:indices sel) of oo oi)]
+    {:n n :n-chunks n-chunks :seg-flags of :seg-offs oo :indices oi :count tot}))
+
+(defn- intersect-rowsel [ct in-sel rs]
+  (if in-sel
+    (let [n (long (:n ct))
+          n-chunks (long (:n-chunks ct))
+          of (long-array (max 1 n-chunks))
+          oo (long-array (inc (max 1 n-chunks)))
+          oi (long-array (max 1 n))
+          tot (rowsel-and-native! n
+                                  (:seg-flags in-sel) (:seg-offs in-sel) (:indices in-sel)
+                                  (:seg-flags rs) (:seg-offs rs) (:indices rs)
+                                  of oo oi)]
+      {:n n :n-chunks n-chunks :seg-flags of :seg-offs oo :indices oi :count tot})
+    rs))
+
+(defn- col-kw? [x]
+  (and (keyword? x) (not= :% x)))
+
+(defn- escaped-const? [x]
+  (and (vector? x) (= 2 (count x))
+       (let [op (nth x 0)]
+         (or (= :_ op) (= :relatum.engine/esc op)))))
+
+(defn- cmp-const? [x]
+  (or (escaped-const? x)
+      (and (not (keyword? x)) (not (vector? x)) (not (fn? x)))))
+
+(defn- unwrap-const [x]
+  (if (escaped-const? x) (nth x 1) x))
+
+(defn- fallback-rowsel [ct in-sel e]
+  (let [rf (expr/row-fn e)]
+    (build-rowsel-from-pred ct in-sel #(boolean (rf %)))))
 
 (defn- filter-simple-cmp
   "Execute `[op col const]` (or flipped `[op const col]`), optionally refining `in-sel`."
@@ -2040,29 +2284,11 @@
         (= op-code OP-EQ)
         (if (and col (not (:has-nulls? col)))
           (empty-rowsel ct)
-          (let [rs (build-rowsel-from-pred ct #(nil? (get % col-kw)))]
-            (if in-sel
-              (let [of (long-array (max 1 n-chunks))
-                    oo (long-array (inc (max 1 n-chunks)))
-                    oi (long-array (max 1 n))
-                    tot (rowsel-and-native! n (:seg-flags in-sel) (:seg-offs in-sel) (:indices in-sel)
-                                            (:seg-flags rs) (:seg-offs rs) (:indices rs)
-                                            of oo oi)]
-                {:n n :n-chunks n-chunks :seg-flags of :seg-offs oo :indices oi :count tot})
-              rs)))
+          (intersect-rowsel ct in-sel (build-rowsel-from-pred ct #(nil? (get % col-kw)))))
         (= op-code OP-NE)
         (if (and col (not (:has-nulls? col)))
           (or in-sel (all-rowsel ct))
-          (let [rs (build-rowsel-from-pred ct #(some? (get % col-kw)))]
-            (if in-sel
-              (let [of (long-array (max 1 n-chunks))
-                    oo (long-array (inc (max 1 n-chunks)))
-                    oi (long-array (max 1 n))
-                    tot (rowsel-and-native! n (:seg-flags in-sel) (:seg-offs in-sel) (:indices in-sel)
-                                            (:seg-flags rs) (:seg-offs rs) (:indices rs)
-                                            of oo oi)]
-                {:n n :n-chunks n-chunks :seg-flags of :seg-offs oo :indices oi :count tot})
-              rs)))
+          (intersect-rowsel ct in-sel (build-rowsel-from-pred ct #(some? (get % col-kw)))))
         :else (empty-rowsel ct))
 
       (nil? col)
@@ -2072,47 +2298,78 @@
       (if-not (number? rhs)
         (if (= op-code OP-NE) (or in-sel (all-rowsel ct)) (empty-rowsel ct))
         (if (integer? rhs)
-          (let [rv (long rhs)
+          (cond
+            (> rhs FIXNUM-MAX)
+            (cond
+              (= op-code OP-NE) (or in-sel (all-rowsel ct))
+              (or (= op-code OP-LT) (= op-code OP-LE))
+              (if (:has-nulls? col)
+                (filter-simple-cmp ct in-sel OP-NE col-kw nil)
+                (or in-sel (all-rowsel ct)))
+              :else (empty-rowsel ct))
+
+            (< rhs FIXNUM-MIN)
+            (cond
+              (= op-code OP-NE) (or in-sel (all-rowsel ct))
+              (or (= op-code OP-GT) (= op-code OP-GE))
+              (if (:has-nulls? col)
+                (filter-simple-cmp ct in-sel OP-NE col-kw nil)
+                (or in-sel (all-rowsel ct)))
+              :else (empty-rowsel ct))
+
+            :else
+            (let [rv (long rhs)
+                  sf (long-array (max 1 n-chunks))
+                  so (long-array (inc (max 1 n-chunks)))
+                  idx (long-array (max 1 n))
+                  hn (if (:has-nulls? col) 1 0)
+                  tot (if in-sel
+                        (refine-long-morsel-native! op-code n (:data col) (:null-bits col) hn
+                                                    (:zm-min col) (:zm-max col) (:zm-cnt col) rv
+                                                    (:seg-flags in-sel) (:seg-offs in-sel) (:indices in-sel)
+                                                    sf so idx)
+                        (filter-long-morsel-native! op-code n (:data col) (:null-bits col) hn
+                                                    (:zm-min col) (:zm-max col) (:zm-cnt col) rv
+                                                    sf so idx))]
+              {:n n :n-chunks n-chunks :seg-flags sf :seg-offs so :indices idx :count tot}))
+          ;; Comparing :int column against non-integer float/ratio
+          (cond
+            (= op-code OP-EQ) (empty-rowsel ct)
+            (= op-code OP-NE) (or in-sel (all-rowsel ct))
+            :else
+            (let [f (case op-code 2 < 3 <= 4 > 5 >=)]
+              (build-rowsel-from-pred ct in-sel #(let [v (get % col-kw)] (and (some? v) (f v rhs))))))))
+
+      (= :real (:kind col))
+      (if-not (number? rhs)
+        (if (= op-code OP-NE) (or in-sel (all-rowsel ct)) (empty-rowsel ct))
+        (cond
+          (and (not (float? rhs)) (= op-code OP-EQ))
+          (empty-rowsel ct)
+
+          (and (not (float? rhs)) (= op-code OP-NE))
+          (or in-sel (all-rowsel ct))
+
+          (and (not (float? rhs))
+               (or (ratio? rhs) (> rhs EXACT-DOUBLE-INT-MAX) (< rhs EXACT-DOUBLE-INT-MIN)))
+          (let [f (case op-code 2 < 3 <= 4 > 5 >=)]
+            (build-rowsel-from-pred ct in-sel #(let [v (get % col-kw)] (and (some? v) (f v rhs)))))
+
+          :else
+          (let [rv (double rhs)
                 sf (long-array (max 1 n-chunks))
                 so (long-array (inc (max 1 n-chunks)))
                 idx (long-array (max 1 n))
                 hn (if (:has-nulls? col) 1 0)
                 tot (if in-sel
-                      (refine-long-morsel-native! op-code n (:data col) (:null-bits col) hn
-                                                  (:zm-min col) (:zm-max col) (:zm-cnt col) rv
-                                                  (:seg-flags in-sel) (:seg-offs in-sel) (:indices in-sel)
-                                                  sf so idx)
-                      (filter-long-morsel-native! op-code n (:data col) (:null-bits col) hn
-                                                  (:zm-min col) (:zm-max col) (:zm-cnt col) rv
-                                                  sf so idx))]
-            {:n n :n-chunks n-chunks :seg-flags sf :seg-offs so :indices idx :count tot})
-          ;; Comparing :int column against non-integer float -> Clojure exact fallback
-          (let [f (case op-code 0 = 1 not= 2 < 3 <= 4 > 5 >=)
-                rs (build-rowsel-from-pred ct #(let [v (get % col-kw)] (and (some? v) (f v rhs))))]
-            (if in-sel
-              (let [of (long-array (max 1 n-chunks)) oo (long-array (inc (max 1 n-chunks))) oi (long-array (max 1 n))
-                    tot (rowsel-and-native! n (:seg-flags in-sel) (:seg-offs in-sel) (:indices in-sel)
-                                            (:seg-flags rs) (:seg-offs rs) (:indices rs) of oo oi)]
-                {:n n :n-chunks n-chunks :seg-flags of :seg-offs oo :indices oi :count tot})
-              rs))))
-
-      (= :real (:kind col))
-      (if-not (number? rhs)
-        (if (= op-code OP-NE) (or in-sel (all-rowsel ct)) (empty-rowsel ct))
-        (let [rv (double rhs)
-              sf (long-array (max 1 n-chunks))
-              so (long-array (inc (max 1 n-chunks)))
-              idx (long-array (max 1 n))
-              hn (if (:has-nulls? col) 1 0)
-              tot (if in-sel
-                    (refine-double-morsel-native! op-code n (:data col) (:null-bits col) hn
-                                                  (:zm-min col) (:zm-max col) (:zm-cnt col) rv
-                                                  (:seg-flags in-sel) (:seg-offs in-sel) (:indices in-sel)
-                                                  sf so idx)
-                    (filter-double-morsel-native! op-code n (:data col) (:null-bits col) hn
-                                                  (:zm-min col) (:zm-max col) (:zm-cnt col) rv
-                                                  sf so idx))]
-          {:n n :n-chunks n-chunks :seg-flags sf :seg-offs so :indices idx :count tot}))
+                      (refine-double-morsel-native! op-code n (:data col) (:null-bits col) hn
+                                                    (:zm-min col) (:zm-max col) (:zm-cnt col) (:zm-has-nan col) rv
+                                                    (:seg-flags in-sel) (:seg-offs in-sel) (:indices in-sel)
+                                                    sf so idx)
+                      (filter-double-morsel-native! op-code n (:data col) (:null-bits col) hn
+                                                    (:zm-min col) (:zm-max col) (:zm-cnt col) (:zm-has-nan col) rv
+                                                    sf so idx))]
+            {:n n :n-chunks n-chunks :seg-flags sf :seg-offs so :indices idx :count tot})))
 
       (or (= :dict (:kind col)) (= :bool (:kind col)))
       (if (or (= op-code OP-EQ) (= op-code OP-NE))
@@ -2121,17 +2378,12 @@
             ;; Value never occurs in column!
             (if (= op-code OP-EQ)
               (empty-rowsel ct)
-              (if (:has-nulls? col)
-                ;; not= rhs is true for all rows including nil (matching Clojure not=)
-                (or in-sel (all-rowsel ct))
-                (or in-sel (all-rowsel ct))))
+              (or in-sel (all-rowsel ct)))
             (let [rv (long code)
                   sf (long-array (max 1 n-chunks))
                   so (long-array (inc (max 1 n-chunks)))
                   idx (long-array (max 1 n))
-                  ;; For not= on dict with nulls, null != rhs is true in Clojure, so pass hn=0
-                  ;; (nulls have code -1 != rv >= 0, which automatically matches OP-NE!)
-                  hn (if (and (:has-nulls? col) (= op-code OP-EQ)) 1 0)
+                  hn (if (:has-nulls? col) 1 0)
                   tot (if in-sel
                         (refine-long-morsel-native! op-code n (:data col) (:null-bits col) hn
                                                     (:zm-min col) (:zm-max col) (:zm-cnt col) rv
@@ -2162,24 +2414,22 @@
                   tot (filter-code-bitset-morsel-native! n (:data col) (:null-bits col) hn
                                                          cbits (dec card) sf so idx)
                   rs {:n n :n-chunks n-chunks :seg-flags sf :seg-offs so :indices idx :count tot}]
-              (if in-sel
-                (let [of (long-array (max 1 n-chunks)) oo (long-array (inc (max 1 n-chunks))) oi (long-array (max 1 n))
-                      t2 (rowsel-and-native! n (:seg-flags in-sel) (:seg-offs in-sel) (:indices in-sel)
-                                             sf so idx of oo oi)]
-                  {:n n :n-chunks n-chunks :seg-flags of :seg-offs oo :indices oi :count t2})
-                rs)))))
+              (intersect-rowsel ct in-sel rs)))))
 
       ;; :obj fallback
       :else
-      (let [f (case op-code 0 = 1 not= 2 #(neg? (compare %1 %2)) 3 #(not (pos? (compare %1 %2)))
-                    4 #(pos? (compare %1 %2)) 5 #(not (neg? (compare %1 %2))))
-            rs (build-rowsel-from-pred ct #(f (get % col-kw) rhs))]
-        (if in-sel
-          (let [of (long-array (max 1 n-chunks)) oo (long-array (inc (max 1 n-chunks))) oi (long-array (max 1 n))
-                t2 (rowsel-and-native! n (:seg-flags in-sel) (:seg-offs in-sel) (:indices in-sel)
-                                       (:seg-flags rs) (:seg-offs rs) (:indices rs) of oo oi)]
-            {:n n :n-chunks n-chunks :seg-flags of :seg-offs oo :indices oi :count t2})
-          rs)))))
+      (let [pred (case op-code
+                   0 #(= (get % col-kw) rhs)
+                   1 #(not= (get % col-kw) rhs)
+                   2 #(let [v (get % col-kw)]
+                        (and (some? v) (if (and (number? v) (number? rhs)) (< v rhs) (neg? (compare v rhs)))))
+                   3 #(let [v (get % col-kw)]
+                        (and (some? v) (if (and (number? v) (number? rhs)) (<= v rhs) (not (pos? (compare v rhs))))))
+                   4 #(let [v (get % col-kw)]
+                        (and (some? v) (if (and (number? v) (number? rhs)) (> v rhs) (pos? (compare v rhs)))))
+                   5 #(let [v (get % col-kw)]
+                        (and (some? v) (if (and (number? v) (number? rhs)) (>= v rhs) (not (neg? (compare v rhs)))))))]
+        (build-rowsel-from-pred ct in-sel pred)))))
 
 (defn- filter-contains-set [ct in-sel val-set col-kw]
   (let [n (long (:n ct))
@@ -2208,28 +2458,17 @@
                 tot (filter-code-bitset-morsel-native! n (:data col) (:null-bits col) hn
                                                        cbits (dec card) sf so idx)
                 rs {:n n :n-chunks n-chunks :seg-flags sf :seg-offs so :indices idx :count tot}]
-            (if in-sel
-              (let [of (long-array (max 1 n-chunks)) oo (long-array (inc (max 1 n-chunks))) oi (long-array (max 1 n))
-                    t2 (rowsel-and-native! n (:seg-flags in-sel) (:seg-offs in-sel) (:indices in-sel)
-                                           sf so idx of oo oi)]
-                {:n n :n-chunks n-chunks :seg-flags of :seg-offs oo :indices oi :count t2})
-              rs))))
+            (intersect-rowsel ct in-sel rs))))
 
       :else
-      (let [rs (build-rowsel-from-pred ct #(contains? val-set (get % col-kw)))]
-        (if in-sel
-          (let [of (long-array (max 1 n-chunks)) oo (long-array (inc (max 1 n-chunks))) oi (long-array (max 1 n))
-                t2 (rowsel-and-native! n (:seg-flags in-sel) (:seg-offs in-sel) (:indices in-sel)
-                                       (:seg-flags rs) (:seg-offs rs) (:indices rs) of oo oi)]
-            {:n n :n-chunks n-chunks :seg-flags of :seg-offs oo :indices oi :count t2})
-          rs)))))
+      (build-rowsel-from-pred ct in-sel #(contains? val-set (get % col-kw))))))
 
 (defn- simple-cmp-shape? [expr]
   (and (vector? expr) (= 3 (count expr))
        (contains? op->code (nth expr 0))
        (let [a (nth expr 1) b (nth expr 2)]
-         (or (and (keyword? a) (not (keyword? b)) (not (vector? b)))
-             (and (keyword? b) (not (keyword? a)) (not (vector? a)))))))
+         (or (and (col-kw? a) (cmp-const? b))
+             (and (col-kw? b) (cmp-const? a))))))
 
 (defn- compound-arithmetic-expr? [expr]
   (and (vector? expr)
@@ -2249,139 +2488,119 @@
        (zero? n) (empty-rowsel ct)
        (true? expr) (or in-sel (all-rowsel ct))
        (or (false? expr) (nil? expr)) (empty-rowsel ct)
-       (keyword? expr) (filter-simple-cmp ct in-sel OP-EQ expr true)
+
+       (col-kw? expr)
+       (let [col (get (:columns ct) expr)]
+         (cond
+           (nil? col) (empty-rowsel ct)
+           (= :bool (:kind col)) (filter-simple-cmp ct in-sel OP-EQ expr true)
+           (or (= :int (:kind col)) (= :real (:kind col)) (= :dict (:kind col)))
+           (filter-simple-cmp ct in-sel OP-NE expr nil)
+           :else
+           (build-rowsel-from-pred ct in-sel #(boolean (get % expr)))))
 
        (not (vector? expr))
        (if (fn? expr)
-         (let [rs (build-rowsel-from-pred ct expr)]
-           (if in-sel
-             (let [of (long-array (max 1 n-chunks)) oo (long-array (inc (max 1 n-chunks))) oi (long-array (max 1 n))
-                   t2 (rowsel-and-native! n (:seg-flags in-sel) (:seg-offs in-sel) (:indices in-sel)
-                                          (:seg-flags rs) (:seg-offs rs) (:indices rs) of oo oi)]
-               {:n n :n-chunks n-chunks :seg-flags of :seg-offs oo :indices oi :count t2})
-             rs))
+         (build-rowsel-from-pred ct in-sel expr)
          (if expr (or in-sel (all-rowsel ct)) (empty-rowsel ct)))
 
+       (empty? expr) (or in-sel (all-rowsel ct))
+
+       (escaped-const? expr)
+       (if (unwrap-const expr) (or in-sel (all-rowsel ct)) (empty-rowsel ct))
+
        :else
-       (let [op (nth expr 0)]
-         (cond
-           ;; Simple comparison [op :col const] or [op const :col]
-           (simple-cmp-shape? expr)
-           (let [opc (get op->code op)
-                 a (nth expr 1) b (nth expr 2)]
-             (if (keyword? a)
-               (filter-simple-cmp ct in-sel opc a b)
-               (filter-simple-cmp ct in-sel (get flip-op opc) b a)))
+       (or (when (and (nil? in-sel) (compound-arithmetic-expr? expr))
+             (try-jit-fused-filter ct expr))
+           (let [op (nth expr 0)]
+             (cond
+               ;; Simple comparison [op :col const] or [op const :col]
+               (simple-cmp-shape? expr)
+               (let [opc (get op->code op)
+                     a (nth expr 1) b (nth expr 2)]
+                 (if (col-kw? a)
+                   (filter-simple-cmp ct in-sel opc a (unwrap-const b))
+                   (filter-simple-cmp ct in-sel (get flip-op opc) b (unwrap-const a))))
 
-           ;; Set membership [contains? #{...} :col]
-           (and (identical? contains? op) (= 3 (count expr))
-                (set? (nth expr 1)) (keyword? (nth expr 2)))
-           (filter-contains-set ct in-sel (nth expr 1) (nth expr 2))
+               ;; Set membership [contains? #{...} :col] (or with escaped set)
+               (and (identical? contains? op) (= 3 (count expr))
+                    (set? (unwrap-const (nth expr 1))) (col-kw? (nth expr 2)))
+               (filter-contains-set ct in-sel (unwrap-const (nth expr 1)) (nth expr 2))
 
-           ;; [nil? :col] / [some? :col]
-           (and (identical? nil? op) (= 2 (count expr)) (keyword? (nth expr 1)))
-           (filter-simple-cmp ct in-sel OP-EQ (nth expr 1) nil)
+               ;; [nil? :col] / [some? :col]
+               (and (identical? nil? op) (= 2 (count expr)) (col-kw? (nth expr 1)))
+               (filter-simple-cmp ct in-sel OP-EQ (nth expr 1) nil)
 
-           (and (identical? some? op) (= 2 (count expr)) (keyword? (nth expr 1)))
-           (filter-simple-cmp ct in-sel OP-NE (nth expr 1) nil)
+               (and (identical? some? op) (= 2 (count expr)) (col-kw? (nth expr 1)))
+               (filter-simple-cmp ct in-sel OP-NE (nth expr 1) nil)
 
-           ;; Compound arithmetic numeric predicate -> try JIT native-fn fusion!
-           (and (nil? in-sel) (compound-arithmetic-expr? expr))
-           (or (try-jit-fused-filter ct expr)
-               ;; Fallback for static jolt build or nullable columns
-               (let [eval-fn (fn eval-expr [row e]
-                               (cond
-                                 (keyword? e) (get row e)
-                                 (vector? e)
-                                 (let [[f & args] e]
-                                   (case f
-                                     :and (every? #(eval-expr row %) args)
-                                     :or (boolean (some #(eval-expr row %) args))
-                                     :not (not (eval-expr row (first args)))
-                                     (apply f (map #(eval-expr row %) args))))
-                                 :else e))]
-                 (build-rowsel-from-pred ct #(boolean (eval-fn % expr)))))
+               ;; [:and p1 p2 ...] — refine morsel-by-morsel (uses zone maps on each step!)
+               (= :and op)
+               (let [args (subvec expr 1)]
+                 (if (empty? args)
+                   (or in-sel (all-rowsel ct))
+                   (reduce (fn [sel sub]
+                             (if (and sel (zero? (long (:count sel))))
+                               (reduced sel)
+                               (select-rows ct sel sub)))
+                           in-sel
+                           args)))
 
-           ;; [:and p1 p2 ...] — refine morsel-by-morsel (uses zone maps on each step!)
-           (= :and op)
-           (let [args (subvec expr 1)]
-             (reduce (fn [sel sub]
-                       (if (and sel (zero? (long (:count sel))))
-                         (reduced sel)
-                         (select-rows ct sel sub)))
-                     in-sel
-                     args))
+               ;; [:or p1 p2 ...] — short-circuiting over unmatched rows
+               (= :or op)
+               (let [args (subvec expr 1)
+                     target-cnt (if in-sel (long (:count in-sel)) n)]
+                 (cond
+                   (or (empty? args) (zero? target-cnt))
+                   (empty-rowsel ct)
 
-           ;; [:or p1 p2 ...]
-           (= :or op)
-           (let [args (subvec expr 1)]
-             (if (empty? args)
-               (empty-rowsel ct)
-               (let [union-sel
-                     (reduce (fn [acc sub]
-                               (let [s2 (select-rows ct nil sub)]
-                                 (cond
-                                   (nil? acc) s2
-                                   (zero? (long (:count acc))) s2
-                                   (zero? (long (:count s2))) acc
-                                   :else
+                   :else
+                   (reduce (fn [acc sub]
+                             (cond
+                               (nil? acc)
+                               (let [s1 (select-rows ct in-sel sub)]
+                                 (if (= (long (:count s1)) target-cnt)
+                                   (reduced s1)
+                                   s1))
+
+                               (zero? (long (:count acc)))
+                               (let [s2 (select-rows ct in-sel sub)]
+                                 (if (= (long (:count s2)) target-cnt)
+                                   (reduced s2)
+                                   s2))
+
+                               (= (long (:count acc)) target-cnt)
+                               (reduced acc)
+
+                               :else
+                               (let [rem (intersect-rowsel ct in-sel (not-rowsel ct acc))
+                                     s2 (select-rows ct rem sub)]
+                                 (if (zero? (long (:count s2)))
+                                   acc
                                    (let [of (long-array (max 1 n-chunks))
                                          oo (long-array (inc (max 1 n-chunks)))
                                          oi (long-array (max 1 n))
                                          tot (rowsel-or-native! n
                                                                 (:seg-flags acc) (:seg-offs acc) (:indices acc)
                                                                 (:seg-flags s2) (:seg-offs s2) (:indices s2)
-                                                                of oo oi)]
-                                     {:n n :n-chunks n-chunks :seg-flags of :seg-offs oo :indices oi :count tot}))))
-                             nil
-                             args)]
-                 (if in-sel
-                   (let [of (long-array (max 1 n-chunks))
-                         oo (long-array (inc (max 1 n-chunks)))
-                         oi (long-array (max 1 n))
-                         tot (rowsel-and-native! n
-                                                 (:seg-flags in-sel) (:seg-offs in-sel) (:indices in-sel)
-                                                 (:seg-flags union-sel) (:seg-offs union-sel) (:indices union-sel)
-                                                 of oo oi)]
-                     {:n n :n-chunks n-chunks :seg-flags of :seg-offs oo :indices oi :count tot})
-                   union-sel))))
+                                                                of oo oi)
+                                         merged {:n n :n-chunks n-chunks :seg-flags of :seg-offs oo :indices oi :count tot}]
+                                     (if (= tot target-cnt)
+                                       (reduced merged)
+                                       merged))))))
+                           nil
+                           args)))
 
-           ;; [:not p]
-           (and (= :not op) (= 2 (count expr)))
-           (let [sub (select-rows ct nil (nth expr 1))
-                 of (long-array (max 1 n-chunks))
-                 oo (long-array (inc (max 1 n-chunks)))
-                 oi (long-array (max 1 n))
-                 tot (rowsel-not-native! n (:seg-flags sub) (:seg-offs sub) (:indices sub) of oo oi)
-                 neg {:n n :n-chunks n-chunks :seg-flags of :seg-offs oo :indices oi :count tot}]
-             (if in-sel
-               (let [af (long-array (max 1 n-chunks)) ao (long-array (inc (max 1 n-chunks))) ai (long-array (max 1 n))
-                     t2 (rowsel-and-native! n (:seg-flags in-sel) (:seg-offs in-sel) (:indices in-sel)
-                                            of oo oi af ao ai)]
-                 {:n n :n-chunks n-chunks :seg-flags af :seg-offs ao :indices ai :count t2})
-               neg))
+               ;; [:not p]
+               (and (= :not op) (= 2 (count expr)))
+               (let [sub (select-rows ct in-sel (nth expr 1))]
+                 (intersect-rowsel ct in-sel (not-rowsel ct sub)))
 
-           ;; Try JIT fused filter for arbitrary numeric expression tree (e.g. [> [+ :a :b] 10])
-           :else
-           (let [rs (or (try-jit-fused-filter ct expr)
-                        (let [eval-fn (fn eval-expr [row e]
-                                        (cond
-                                          (keyword? e) (get row e)
-                                          (vector? e)
-                                          (let [[f & args] e]
-                                            (case f
-                                              :and (every? #(eval-expr row %) args)
-                                              :or (boolean (some #(eval-expr row %) args))
-                                              :not (not (eval-expr row (first args)))
-                                              (apply f (map #(eval-expr row %) args))))
-                                          :else e))]
-                          (build-rowsel-from-pred ct #(boolean (eval-fn % expr)))))]
-             (if in-sel
-               (let [of (long-array (max 1 n-chunks)) oo (long-array (inc (max 1 n-chunks))) oi (long-array (max 1 n))
-                     t2 (rowsel-and-native! n (:seg-flags in-sel) (:seg-offs in-sel) (:indices in-sel)
-                                            (:seg-flags rs) (:seg-offs rs) (:indices rs) of oo oi)]
-                 {:n n :n-chunks n-chunks :seg-flags of :seg-offs oo :indices oi :count t2})
-               rs))))))))
+               ;; Try JIT fused filter for arbitrary numeric expression tree, else relatum.engine.expr/row-fn
+               :else
+               (if-some [rs (try-jit-fused-filter ct expr)]
+                 (intersect-rowsel ct in-sel rs)
+                 (fallback-rowsel ct in-sel expr)))))))))
 
 (defn rowsel-indices
   "Materialize a rowsel's matching row indices as a compact `^longs` array."
@@ -2478,7 +2697,10 @@
      (cond
        (or (zero? n) (nil? col)) 0
        (and sel (zero? (long (:count sel)))) 0
-       (and (nil? sel) (or (= :dict (:kind col)) (= :bool (:kind col))))
+       (and (nil? sel) (= :bool (:kind col)))
+       ;; Whole-table exact distinct count for :bool is tracked in build-bool-column (0/1/2)
+       (long (:distinct-count col))
+       (and (nil? sel) (= :dict (:kind col)))
        ;; Whole-table exact distinct count for dict is already O(1)!
        (long (:card col))
        (or (= :dict (:kind col)) (= :bool (:kind col)))
@@ -2499,60 +2721,93 @@
 ;; ---------------------------------------------------------------------------
 ;; Whole-table and filtered aggregates (zone-map accelerated)
 
-(defn- agg-col-stats [ct sel col-kw]
-  (let [n (long (:n ct))
-        col (get (:columns ct) col-kw)
-        use-sel (if sel 1 0)
-        sf (if sel (:seg-flags sel) dummy-longs)
-        so (if sel (:seg-offs sel) dummy-longs)
-        idx (if sel (:indices sel) dummy-longs)]
-    (cond
-      (or (zero? n) (nil? col) (and sel (zero? (long (:count sel)))))
-      {:count 0 :sum 0 :min nil :max nil}
+(defn- agg-col-stats
+  ([ct sel col-kw] (agg-col-stats ct sel col-kw #{:count :sum :min :max}))
+  ([ct sel col-kw needed-ops]
+   (let [n (long (:n ct))
+         col (get (:columns ct) col-kw)
+         use-sel (if sel 1 0)
+         sf (if sel (:seg-flags sel) dummy-longs)
+         so (if sel (:seg-offs sel) dummy-longs)
+         idx (if sel (:indices sel) dummy-longs)]
+     (cond
+       (or (zero? n) (nil? col) (and sel (zero? (long (:count sel)))))
+       {:count 0 :sum (if (= :real (:kind col)) 0.0 0) :min nil :max nil}
 
-      (= :int (:kind col))
-      (let [out (long-array 4)
-            hn (if (:has-nulls? col) 1 0)
-            zm-ok (if (:zm-sum-ok? col) 1 0)]
-        (try
-          (let [cnt (agg-long-rowsel-native! n (:data col) (:null-bits col) hn
-                                             (:zm-min col) (:zm-max col) (:zm-sum col) (:zm-cnt col) zm-ok
-                                             use-sel sf so idx 1 out)]
-            {:count cnt
-             :sum (aget out 1)
-             :min (when (pos? cnt) (aget out 2))
-             :max (when (pos? cnt) (aget out 3))})
-          (catch Exception _
-            ;; Overflow in int64/fixnum sum -> compute count/min/max natively and sum with +'
-            (let [cnt (agg-long-rowsel-native! n (:data col) (:null-bits col) hn
-                                               (:zm-min col) (:zm-max col) (:zm-sum col) (:zm-cnt col) 0
-                                               use-sel sf so idx 0 out)
-                  big-sum (reduce (fn [acc row]
-                                    (if-some [v (get row col-kw)] (+' acc v) acc))
-                                  0 (rows ct sel))]
-              {:count cnt
-               :sum big-sum
-               :min (when (pos? cnt) (aget out 2))
-               :max (when (pos? cnt) (aget out 3))}))))
+       (= :int (:kind col))
+       (let [out (long-array 4)
+             hn (if (:has-nulls? col) 1 0)
+             zm-ok (if (:zm-sum-ok? col) 1 0)]
+         (try
+           (let [cnt (agg-long-rowsel-native! n (:data col) (:null-bits col) hn
+                                              (:zm-min col) (:zm-max col) (:zm-sum col) (:zm-cnt col) zm-ok
+                                              use-sel sf so idx 1 out)]
+             {:count cnt
+              :sum (aget out 1)
+              :min (when (pos? cnt) (aget out 2))
+              :max (when (pos? cnt) (aget out 3))})
+           (catch Exception _
+             ;; Overflow in int64/fixnum sum -> compute count/min/max natively and sum with +'
+             (let [cnt (agg-long-rowsel-native! n (:data col) (:null-bits col) hn
+                                                (:zm-min col) (:zm-max col) (:zm-sum col) (:zm-cnt col) 0
+                                                use-sel sf so idx 0 out)
+                   big-sum (if (contains? needed-ops :sum)
+                             (reduce (fn [acc row]
+                                       (if-some [v (get row col-kw)] (+' acc v) acc))
+                                     0 (rows ct sel))
+                             0)]
+               {:count cnt
+                :sum big-sum
+                :min (when (pos? cnt) (aget out 2))
+                :max (when (pos? cnt) (aget out 3))}))))
 
-      (= :real (:kind col))
-      (let [out-cnt (long-array 1)
-            out-d (double-array 3)
-            hn (if (:has-nulls? col) 1 0)
-            cnt (agg-double-rowsel-native! n (:data col) (:null-bits col) hn
-                                           (:zm-min col) (:zm-max col) (:zm-sum col) (:zm-cnt col)
-                                           use-sel sf so idx out-cnt out-d)]
-        {:count cnt
-         :sum (if (pos? cnt) (aget out-d 0) 0.0)
-         :min (when (pos? cnt) (aget out-d 1))
-         :max (when (pos? cnt) (aget out-d 2))})
+       (= :real (:kind col))
+       (let [out-cnt (long-array 1)
+             out-d (double-array 3)
+             hn (if (:has-nulls? col) 1 0)
+             cnt (agg-double-rowsel-native! n (:data col) (:null-bits col) hn
+                                            (:zm-min col) (:zm-max col) (:zm-sum col) (:zm-cnt col)
+                                            (:zm-has-nan col)
+                                            use-sel sf so idx out-cnt out-d)]
+         {:count cnt
+          :sum (if (pos? cnt) (aget out-d 0) 0.0)
+          :min (when (pos? cnt) (aget out-d 1))
+          :max (when (pos? cnt) (aget out-d 2))})
 
-      :else
-      (let [vs (into [] (keep col-kw) (rows ct sel))]
-        {:count (count vs)
-         :sum (if (and (seq vs) (number? (first vs))) (reduce +' 0 vs) 0)
-         :min (when (seq vs) (reduce (fn [a b] (if (neg? (compare a b)) a b)) vs))
-         :max (when (seq vs) (reduce (fn [a b] (if (pos? (compare a b)) a b)) vs))}))))
+       :else
+       (let [need-sum? (contains? needed-ops :sum)
+             need-min? (contains? needed-ops :min)
+             need-max? (contains? needed-ops :max)]
+         (if (and (not need-sum?) (not need-min?) (not need-max?))
+           ;; Count-only fast path: never call compare or +'
+           (let [cnt (if (not (:has-nulls? col))
+                       (if sel (long (:count sel)) n)
+                       (reduce (fn [^long acc row]
+                                 (if (some? (get row col-kw)) (unchecked-inc acc) acc))
+                               0
+                               (rows ct sel)))]
+             {:count cnt :sum 0 :min nil :max nil})
+           (let [rs (rows ct sel)
+                 rn (count rs)]
+             (loop [i 0 cnt 0 sum 0 has-num? false mn nil mx nil]
+               (if (< i rn)
+                 (let [v (get (nth rs i) col-kw)]
+                   (if (nil? v)
+                     (recur (unchecked-inc i) cnt sum has-num? mn mx)
+                     (let [cnt' (unchecked-inc cnt)
+                           num? (and need-sum? (number? v))
+                           sum' (if num? (+' sum v) sum)
+                           mn' (if need-min?
+                                 (if (zero? cnt) v (if (neg? (compare v mn)) v mn))
+                                 mn)
+                           mx' (if need-max?
+                                 (if (zero? cnt) v (if (pos? (compare v mx)) v mx))
+                                 mx)]
+                       (recur (unchecked-inc i) cnt' sum' (or has-num? num?) mn' mx'))))
+                 {:count cnt
+                  :sum (if has-num? sum 0)
+                  :min mn
+                  :max mx})))))))))
 
 (defn aggregate
   "Compute aggregates over `ct` (optionally filtered by `sel`).
@@ -2568,10 +2823,17 @@
   ([ct sel aggs]
    (let [pairs (if (map? aggs) (seq aggs) aggs)
          row-count (if sel (long (:count sel)) (long (:n ct)))
+         col->ops (reduce (fn [m [_ [op col-kw]]]
+                            (if (and col-kw (#{:count :sum :min :max :avg} op))
+                              (let [ops (if (= :avg op) [:count :sum] [op])]
+                                (update m col-kw (fnil into #{}) ops))
+                              m))
+                          {}
+                          pairs)
          stats-cache (volatile! {})
          get-stats (fn [col-kw]
                      (or (get @stats-cache col-kw)
-                         (let [st (agg-col-stats ct sel col-kw)]
+                         (let [st (agg-col-stats ct sel col-kw (get col->ops col-kw #{:count :sum :min :max}))]
                            (vswap! stats-cache assoc col-kw st)
                            st)))]
      (reduce (fn [m [binding spec]]
@@ -2682,6 +2944,103 @@
   (dotimes [i (alength arr)] (aset arr i 0))
   arr)
 
+(defn- groupby-dense-obj-nonnull-count!
+  "Count non-nil rows of an :obj value column per dense group ID."
+  [^long n ^longs gids ^longs g-nb ^long g-hn ^long g-off ^long null-gid
+   ^objects data sel ^longs vcnt]
+  (if sel
+    (let [idxs ^longs (rowsel-indices sel)
+          tot (alength idxs)]
+      (loop [k 0]
+        (when (< k tot)
+          (let [ri (aget idxs k)]
+            (when (some? (aget data ri))
+              (let [g (if (and (pos? g-hn)
+                               (zero? (bit-and (aget g-nb (bit-shift-right ri 5))
+                                               (bit-shift-left 1 (bit-and ri 31)))))
+                        null-gid
+                        (- (aget gids ri) g-off))]
+                (aset vcnt g (unchecked-inc (aget vcnt g))))))
+          (recur (unchecked-inc k)))))
+    (loop [ri 0]
+      (when (< ri n)
+        (when (some? (aget data ri))
+          (let [g (if (and (pos? g-hn)
+                           (zero? (bit-and (aget g-nb (bit-shift-right ri 5))
+                                           (bit-shift-left 1 (bit-and ri 31)))))
+                    null-gid
+                    (- (aget gids ri) g-off))]
+            (aset vcnt g (unchecked-inc (aget vcnt g)))))
+        (recur (unchecked-inc ri)))))
+  vcnt)
+
+(defn- agg-bucket-rows
+  "Compute aggregate `pairs` directly over a bucket's row vector `grp`,
+   preserving parent column `:kind` (e.g. `:real` -> 0.0 empty sum) and
+   avoiding per-bucket `columnize-rows` rebuilds."
+  [grp parent-cols pairs]
+  (let [row-count (count grp)
+        col->ops (reduce (fn [m [_ [op col-kw]]]
+                           (if (and col-kw (#{:count :sum :min :max :avg} op))
+                             (let [ops (if (= :avg op) [:count :sum] [op])]
+                               (update m col-kw (fnil into #{}) ops))
+                             m))
+                         {}
+                         pairs)
+        col-stats
+        (reduce-kv
+          (fn [m col-kw needed-ops]
+            (let [kind (:kind (get parent-cols col-kw))
+                  need-sum? (contains? needed-ops :sum)
+                  need-min? (contains? needed-ops :min)
+                  need-max? (contains? needed-ops :max)]
+              (loop [i 0 cnt 0 sum (if (= :real kind) 0.0 0) has-num? (= :real kind) mn nil mx nil]
+                (if (< i row-count)
+                  (let [v (get (nth grp i) col-kw)]
+                    (if (nil? v)
+                      (recur (unchecked-inc i) cnt sum has-num? mn mx)
+                      (let [cnt' (unchecked-inc cnt)
+                            sum' (if need-sum?
+                                   (cond
+                                     (= :real kind) (+ (double sum) (double v))
+                                     (number? v) (+' sum v)
+                                     :else sum)
+                                   sum)
+                            has-num?' (or has-num? (and need-sum? (number? v)))
+                            mn' (if need-min?
+                                  (if (zero? cnt) v (if (neg? (compare v mn)) v mn))
+                                  mn)
+                            mx' (if need-max?
+                                  (if (zero? cnt) v (if (pos? (compare v mx)) v mx))
+                                  mx)]
+                        (recur (unchecked-inc i) cnt' sum' has-num?' mn' mx'))))
+                  (assoc m col-kw {:count cnt
+                                   :sum (if (= :real kind) (double sum) (if has-num? sum 0))
+                                   :min mn
+                                   :max mx})))))
+          {}
+          col->ops)]
+    (reduce (fn [m [binding spec]]
+              (let [[op col-kw] spec
+                    v (case op
+                        :count (if col-kw (:count (get col-stats col-kw)) row-count)
+                        :sum (:sum (get col-stats col-kw))
+                        :min (:min (get col-stats col-kw))
+                        :max (:max (get col-stats col-kw))
+                        :avg (let [st (get col-stats col-kw)
+                                   c (long (:count st))]
+                               (if (pos? c) (/ (double (:sum st)) (double c)) nil))
+                        (:count-distinct :count-distinct-approx)
+                        (let [s (transient #{})]
+                          (dotimes [i row-count]
+                            (let [v (get (nth grp i) col-kw)]
+                              (when (some? v) (conj! s v))))
+                          (count (persistent! s)))
+                        (throw (ex-info (str "Unknown columnar aggregate op: " op) {:op op :spec spec})))]
+                (assoc m binding v)))
+            {}
+            pairs)))
+
 (defn group-by
   "Group rows of `ct` (optionally filtered by `sel`) by `group-cols` and compute
    `aggs` (`[binding [op col?]]` pairs).
@@ -2722,38 +3081,58 @@
                  col-stats
                  (reduce
                    (fn [m col-kw]
-                     (let [col (get (:columns ct) col-kw)
-                           vcnt (long-array ng)
-                           hn (if (:has-nulls? col) 1 0)]
-                       (case (:kind col)
-                         :int
-                         (let [vsum (long-array ng)
-                               vmin (long-array ng)
-                               vmax (long-array ng)
-                               sum-ok? (try
-                                         (groupby-dense-long-native!
-                                           n gids g-nb g-hn g-off null-gid
-                                           (:data col) (:null-bits col) hn
-                                           use-sel sf so idx 1 vcnt vsum vmin vmax)
-                                         true
-                                         (catch Exception _
-                                           (zero-longs! vcnt)
-                                           (groupby-dense-long-native!
-                                             n gids g-nb g-hn g-off null-gid
-                                             (:data col) (:null-bits col) hn
-                                             use-sel sf so idx 0 vcnt vsum vmin vmax)
-                                           false))]
-                           (assoc m col-kw {:kind :int :vcnt vcnt :vsum vsum :vmin vmin :vmax vmax :sum-ok? sum-ok?}))
-                         :real
-                         (let [vsum (double-array ng)
-                               vmin (double-array ng)
-                               vmax (double-array ng)]
-                           (groupby-dense-double-native!
-                             n gids g-nb g-hn g-off null-gid
-                             (:data col) (:null-bits col) hn
-                             use-sel sf so idx vcnt vsum vmin vmax)
-                           (assoc m col-kw {:kind :real :vcnt vcnt :vsum vsum :vmin vmin :vmax vmax}))
-                         m)))
+                     (let [col (get (:columns ct) col-kw)]
+                       (if (nil? col)
+                         m
+                         (let [hn (if (:has-nulls? col) 1 0)]
+                           (case (:kind col)
+                             :int
+                             (let [vcnt (long-array ng)
+                                   vsum (long-array ng)
+                                   vmin (long-array ng)
+                                   vmax (long-array ng)
+                                   sum-ok? (try
+                                             (groupby-dense-long-native!
+                                               n gids g-nb g-hn g-off null-gid
+                                               (:data col) (:null-bits col) hn
+                                               use-sel sf so idx 1 vcnt vsum vmin vmax)
+                                             true
+                                             (catch Exception _
+                                               (zero-longs! vcnt)
+                                               (groupby-dense-long-native!
+                                                 n gids g-nb g-hn g-off null-gid
+                                                 (:data col) (:null-bits col) hn
+                                                 use-sel sf so idx 0 vcnt vsum vmin vmax)
+                                               false))]
+                               (assoc m col-kw {:kind :int :vcnt vcnt :vsum vsum :vmin vmin :vmax vmax :sum-ok? sum-ok?}))
+                             :real
+                             (let [vcnt (long-array ng)
+                                   vsum (double-array ng)
+                                   vmin (double-array ng)
+                                   vmax (double-array ng)]
+                               (groupby-dense-double-native!
+                                 n gids g-nb g-hn g-off null-gid
+                                 (:data col) (:null-bits col) hn
+                                 use-sel sf so idx vcnt vsum vmin vmax)
+                               (assoc m col-kw {:kind :real :vcnt vcnt :vsum vsum :vmin vmin :vmax vmax}))
+                             (:dict :bool)
+                             (if (:has-nulls? col)
+                               (let [vcnt (long-array ng)]
+                                 (groupby-dense-nonnull-count-native!
+                                   n gids g-nb g-hn g-off null-gid
+                                   (:null-bits col) hn
+                                   use-sel sf so idx vcnt)
+                                 (assoc m col-kw {:kind (:kind col) :vcnt vcnt}))
+                               (assoc m col-kw {:kind (:kind col) :vcnt row-cnt}))
+                             :obj
+                             (if (:has-nulls? col)
+                               (let [vcnt (long-array ng)]
+                                 (groupby-dense-obj-nonnull-count!
+                                   n gids g-nb g-hn g-off null-gid
+                                   (:data col) sel vcnt)
+                                 (assoc m col-kw {:kind :obj :vcnt vcnt}))
+                               (assoc m col-kw {:kind :obj :vcnt row-cnt}))
+                             m)))))
                    {}
                    val-cols)
                  ;; Check if any int sum overflowed and needs exact bigint sum fallback
@@ -2786,7 +3165,7 @@
                          row (reduce (fn [r [binding [op col-kw]]]
                                        (let [st (when col-kw (get col-stats col-kw))
                                              v (case op
-                                                 :count (if col-kw (aget ^longs (:vcnt st) g) rc)
+                                                 :count (if col-kw (if st (aget ^longs (:vcnt st) g) 0) rc)
                                                  :sum (if (= :int (:kind st))
                                                         (if (:sum-ok? st)
                                                           (aget ^longs (:vsum st) g)
@@ -2820,11 +3199,11 @@
                  gfn (if (= 1 (count group-cols))
                        (let [c (nth group-cols 0)] #(vector (get % c)))
                        (apply juxt group-cols))
-                 buckets (clj/group-by gfn src)]
+                 buckets (clj/group-by gfn src)
+                 parent-cols (:columns ct)]
              (mapv (fn [[gvals grp]]
-                     (let [base (zipmap group-cols gvals)
-                           sub-ct (columnize-rows grp)]
-                       (merge base (aggregate sub-ct pairs))))
+                     (merge (zipmap group-cols gvals)
+                            (agg-bucket-rows grp parent-cols pairs)))
                    buckets))))))))
 
 ;; ---------------------------------------------------------------------------
@@ -2861,7 +3240,7 @@
                                       (:zm-min col) (:zm-max col) (:zm-cnt col)
                                       use-sel sf so idx cap desc out)
                    (topk-double-native! n (:data col) (:null-bits col) hn
-                                        (:zm-min col) (:zm-max col) (:zm-cnt col)
+                                        (:zm-min col) (:zm-max col) (:zm-cnt col) (:zm-has-nan col)
                                         use-sel sf so idx cap desc out))]
          (if (not (:has-nulls? col))
            (if (= got cap) out (copy-longs out got))
@@ -3069,7 +3448,7 @@
 
 (defn join-rows
   "Execute `hash-join` and materialize the merged row maps (right overwrites left,
-   matching Relatum's `:join` semantics)."
+   deduplicated in first-seen order to match Relatum's `:join` set semantics)."
   [left-ct right-ct left-col right-col]
   (let [{:keys [left-idx right-idx count]} (hash-join left-ct right-ct left-col right-col)
         cnt (long count)
@@ -3079,7 +3458,11 @@
         ri ^longs right-idx]
     (if (zero? cnt)
       []
-      (let [out (transient [])]
+      (let [out (transient [])
+            seen (volatile! (transient #{}))]
         (dotimes [k cnt]
-          (conj! out (conj (nth lrows (aget li k)) (nth rrows (aget ri k)))))
+          (let [row (conj (nth lrows (aget li k)) (nth rrows (aget ri k)))]
+            (when-not (contains? @seen row)
+              (vreset! seen (conj! @seen row))
+              (conj! out row))))
         (persistent! out)))))

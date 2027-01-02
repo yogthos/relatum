@@ -229,6 +229,8 @@
   @(.rev-csr g))
 
 ;; ── Build helpers ─────────────────────────────────────────────────────
+(def ^:private max-node-id 2147483645) ;; Integer/MAX_VALUE - 2, so (nn + 1) <= Integer/MAX_VALUE
+
 (defn- check-edge
   "An edge must name both endpoints, integer endpoints are node ids and ids
    are nonnegative, and a weight must be a finite nonnegative number —
@@ -291,29 +293,48 @@
                          edges)]
     (if numeric?
       ;; flatiron semantics: node values are ids, n-nodes = max id + 1
-      (let [src (long-array n-edges)
-            dst (long-array n-edges)
-            has-w (volatile! false)
-            mx (volatile! 0)]
+      (do
         (dotimes [i n-edges]
           (let [e (nth edges i)
-                s (long (:src e))
-                d (long (:dst e))]
-            (aset src i s)
-            (aset dst i d)
-            (when (> s @mx) (vreset! mx s))
-            (when (> d @mx) (vreset! mx d))
-            (when (and (not @has-w) (some? (:weight e)))
-              (vreset! has-w true))))
-        (let [nn (if (zero? n-edges) 0 (unchecked-inc (long @mx)))
-              wts (when @has-w
-                    (let [out (double-array n-edges)]
-                      (dotimes [i n-edges]
-                        (aset out i (double (or (:weight (nth edges i)) 1.0))))
-                      out))
-              [fo ft fw] (build-csr-w src dst wts n-edges nn)
-              rev (make-rev-delay fo ft nn n-edges)]
-          (->Graph fo ft rev nn n-edges fw nil nil)))
+                sv (:src e)
+                dv (:dst e)]
+            (when (> sv max-node-id)
+              (throw (ex-info (str "edge " i ": integer node id exceeds max supported id " max-node-id)
+                              {:relatum/error :node-out-of-range
+                               :which :src
+                               :node sv
+                               :edge-index i
+                               :edge e})))
+            (when (> dv max-node-id)
+              (throw (ex-info (str "edge " i ": integer node id exceeds max supported id " max-node-id)
+                              {:relatum/error :node-out-of-range
+                               :which :dst
+                               :node dv
+                               :edge-index i
+                               :edge e})))))
+        (let [src (long-array n-edges)
+              dst (long-array n-edges)
+              has-w (volatile! false)
+              mx (volatile! 0)]
+          (dotimes [i n-edges]
+            (let [e (nth edges i)
+                  s (long (:src e))
+                  d (long (:dst e))]
+              (aset src i s)
+              (aset dst i d)
+              (when (> s @mx) (vreset! mx s))
+              (when (> d @mx) (vreset! mx d))
+              (when (and (not @has-w) (some? (:weight e)))
+                (vreset! has-w true))))
+          (let [nn (if (zero? n-edges) 0 (unchecked-inc (long @mx)))
+                wts (when @has-w
+                      (let [out (double-array n-edges)]
+                        (dotimes [i n-edges]
+                          (aset out i (double (or (:weight (nth edges i)) 1.0))))
+                        out))
+                [fo ft fw] (build-csr-w src dst wts n-edges nn)
+                rev (make-rev-delay fo ft nn n-edges)]
+            (->Graph fo ft rev nn n-edges fw nil nil))))
       ;; dictionary encoding: intern node values to dense ids
       (let [src (long-array n-edges)
             dst (long-array n-edges)
@@ -449,14 +470,14 @@
         (persistent! out)))))
 
 (defn- f64-rows
-  [value-name ^doubles vals ^long nn ^Graph g]
+  [value-name ^doubles vals ^longs reached ^long nn ^Graph g]
   (let [ids (.ids g)]
     (loop [i 0 out (transient [])]
       (if (< i nn)
-        (let [v (aget vals i)]
-          (recur (unchecked-inc i)
-                 (conj! out {:node (if ids (nth ids i) i)
-                             value-name (when-not (Double/isInfinite v) v)})))
+        (recur (unchecked-inc i)
+               (conj! out {:node (if ids (nth ids i) i)
+                           value-name (when (pos? (aget reached i))
+                                        (aget vals i))}))
         (persistent! out)))))
 
 (defn- f64-all-rows
@@ -589,16 +610,18 @@
 
 (defn- dijkstra-native!
   [^long nn ^long ne ^longs fo ^longs ft ^doubles wts ^boolean weighted?
-   ^doubles dist ^longs prev ^boolean track-prev? ^long start ^long target ^double inf]
+   ^doubles dist ^longs reached ^longs prev ^boolean track-prev? ^long start ^long target ^double inf]
   (native [^long nn ^long ne ^longs fo ^longs ft ^doubles wts ^boolean weighted?
-           ^doubles dist ^longs prev ^boolean track-prev? ^long start ^long target ^double inf]
+           ^doubles dist ^longs reached ^longs prev ^boolean track-prev? ^long start ^long target ^double inf]
     (loop [i 0]
       (when (< i nn)
         (aset dist i inf)
+        (aset reached i 0)
         (when track-prev? (aset prev i -1))
         (recur (inc i))))
     (when (and (>= start 0) (< start nn))
       (aset dist start 0.0)
+      (aset reached start 1)
       (when (not= start target)
         (let [nwords (inc (unsigned-bit-shift-right nn 5))
               visited (long-array nwords)
@@ -627,8 +650,9 @@
                                          (let [v (aget ft j)
                                                w (if weighted? (aget wts j) 1.0)
                                                nd (+ d w)]
-                                           (if (< nd (aget dist v))
+                                           (if (or (zero? (aget reached v)) (< nd (aget dist v)))
                                              (do
+                                               (aset reached v 1)
                                                (aset dist v nd)
                                                (when track-prev? (aset prev v u))
                                                (recur (inc j) (heap-push! hd hn hs nd v)))
@@ -667,14 +691,15 @@
    unreachable nodes have nil distance."
   [^Graph g start]
   (let [nn (.n-nodes g)
-        dist (double-array nn)]
+        dist (double-array nn)
+        reached (long-array nn)]
     (when (pos? nn)
       (let [s (long (or (node-id g start) -1))
             wts (.weights g)]
         (dijkstra-native! nn (.n-edges g) (.fwd-offsets g) (.fwd-targets g)
                           (or wts dummy-doubles) (boolean wts)
-                          dist dummy-longs false s -1 Double/POSITIVE_INFINITY)))
-    (f64-rows :distance dist nn g)))
+                          dist reached dummy-longs false s -1 Double/POSITIVE_INFINITY)))
+    (f64-rows :distance dist reached nn g)))
 
 ;; ── shortest-path ──────────────────────────────────────────────────────
 (defn- rebuild-path
@@ -687,9 +712,9 @@
 
 (defn shortest-path
   "Fewest-hops (unweighted) or cheapest (weighted, when any edge carries a
-   :weight) path from `a` to `b`, as {:path [nodes...] :distance d}. Hops
-   are longs; weighted distance is a double. Returns nil when there is no
-   path. `a` and `b` accept node values or ids."
+   :weight) path from `a` to `b`, as {:path [nodes...] :distance d}.
+   `:distance` is always a double. Returns nil when there is no path.
+   `a` and `b` accept node values or ids."
   [^Graph g a b]
   (when-some [from (node-id g a)]
     (when-some [to (node-id g b)]
@@ -699,11 +724,12 @@
               wts (.weights g)]
           (if wts
             (let [dist (double-array nn)
+                  reached (long-array nn)
                   prev (long-array nn)]
               (dijkstra-native! nn (.n-edges g) (.fwd-offsets g) (.fwd-targets g)
-                                wts true dist prev true (long from) (long to)
+                                wts true dist reached prev true (long from) (long to)
                                 Double/POSITIVE_INFINITY)
-              (when (not= (aget dist to) Double/POSITIVE_INFINITY)
+              (when (pos? (aget reached to))
                 {:path (rebuild-path g prev to)
                  :distance (aget dist to)}))
             (let [dist (long-array nn)
@@ -768,7 +794,7 @@
                   (if (and (> tol 0.0) (< diff tol))
                     (inc iter)
                     (recur (inc iter))))
-                iters))]
+                iter))]
         (when (not (zero? (bit-and done-iters 1)))
           (loop [i 0]
             (when (< i nn)
@@ -932,18 +958,23 @@
   (native [^long nn ^long ne ^longs fo ^longs ft ^longs ro ^longs rt ^longs comm ^long max-iters]
     (let [deg (long-array nn)
           comm-tot (long-array nn)
+          comm-cnt (long-array nn)
+          free-stk (long-array nn)
+          ft-box (long-array 1)
           k-in (long-array nn)
           touched (long-array nn)
           two-m (if (pos? ne) (double (* 2 ne)) 1.0)
           inv-2m (/ 1.0 two-m)
           inv-2m2 (* inv-2m inv-2m)]
+      (aset ft-box 0 0)
       (loop [i 0]
         (when (< i nn)
           (let [d (+ (- (aget fo (inc i)) (aget fo i))
                      (- (aget ro (inc i)) (aget ro i)))]
             (aset comm i i)
             (aset deg i d)
-            (aset comm-tot i d))
+            (aset comm-tot i d)
+            (aset comm-cnt i 1))
           (recur (inc i))))
       (loop [iter 0]
         (when (< iter max-iters)
@@ -957,7 +988,16 @@
                           nt (louvain-scan-dir! ro rt comm k-in touched v nt1)
                           k-old (double (aget k-in old-c))
                           tot-old-wo (double (- (aget comm-tot old-c) kv-l))
-                          best-c (loop [t 0 bc old-c bg 0.0]
+                          ft-cur (aget ft-box 0)
+                          can-leave? (and (> (aget comm-cnt old-c) 1) (pos? ft-cur))
+                          empty-gain (if can-leave?
+                                       (- (* (- 0.0 k-old) inv-2m)
+                                          (* kv (* (- 0.0 tot-old-wo) inv-2m2)))
+                                       0.0)
+                          use-empty? (and can-leave? (> empty-gain 1.0e-12))
+                          init-c (if use-empty? -1 old-c)
+                          init-g (if use-empty? empty-gain 1.0e-12)
+                          best-c (loop [t 0 bc init-c bg init-g]
                                    (if (< t nt)
                                      (let [c (aget touched t)]
                                        (if (= c old-c)
@@ -973,10 +1013,22 @@
                           (aset k-in (aget touched t) 0)
                           (recur (inc t))))
                       (if (not= best-c old-c)
-                        (do
+                        (let [target-c (if (= best-c -1)
+                                         (let [nft (dec (aget ft-box 0))
+                                               ec (aget free-stk nft)]
+                                           (aset ft-box 0 nft)
+                                           ec)
+                                         best-c)
+                              old-cnt (dec (aget comm-cnt old-c))]
+                          (aset comm-cnt old-c old-cnt)
+                          (when (zero? old-cnt)
+                            (let [ft-now (aget ft-box 0)]
+                              (aset free-stk ft-now old-c)
+                              (aset ft-box 0 (inc ft-now))))
+                          (aset comm-cnt target-c (inc (aget comm-cnt target-c)))
                           (aset comm-tot old-c (- (aget comm-tot old-c) kv-l))
-                          (aset comm-tot best-c (+ (aget comm-tot best-c) kv-l))
-                          (aset comm v best-c)
+                          (aset comm-tot target-c (+ (aget comm-tot target-c) kv-l))
+                          (aset comm v target-c)
                           (recur (inc v) true))
                         (recur (inc v) moved)))
                     moved))]
@@ -1125,12 +1177,11 @@
   [^long nn ^long ne ^longs fo ^longs ft ^longs ro ^longs rt ^doubles cb ^long sample]
   (native [^long nn ^long ne ^longs fo ^longs ft ^longs ro ^longs rt ^doubles cb ^long sample]
     (let [n-sources (if (and (pos? sample) (< sample nn)) sample nn)
-          stride (if (< n-sources nn) (quot nn n-sources) 1)
           sigma (double-array nn)
           delta (double-array nn)
+          layer-scale (double-array nn)
           dist (long-array nn)
           q (long-array nn)
-          stk (long-array nn)
           m-cap (let [m2 (* 2 ne)] (if (pos? m2) m2 1))
           pred-data (long-array m-cap)
           pred-off (long-array (inc nn))
@@ -1142,11 +1193,12 @@
           (recur (inc i))))
       (loop [si 0 ep-base 0]
         (when (< si n-sources)
-          (let [s (rem (* si stride) nn)]
+          (let [s (if (< n-sources nn) (quot (* si nn) n-sources) si)]
             (loop [i 0]
               (when (< i nn)
                 (aset sigma i 0.0)
                 (aset delta i 0.0)
+                (aset layer-scale i 1.0)
                 (aset dist i -1)
                 (aset pred-off i 0)
                 (recur (inc i))))
@@ -1154,19 +1206,37 @@
             (aset sigma s 1.0)
             (aset dist s 0)
             (aset q 0 s)
-            ;; Pass 1: BFS discovery, sigma, predecessor counts
+            ;; Pass 1: layer-by-layer BFS discovery, normalized sigma, predecessor counts
             (let [ep1
-                  (loop [qh 0 qt 1 sp 0 ep ep-base]
-                    (if (< qh qt)
-                      (let [v (aget q qh)
-                            dv (aget dist v)
-                            sv (aget sigma v)
-                            ep-next (inc ep)]
-                        (aset stk sp v)
-                        (let [qt1 (brandes-bfs-dir! fo ft dist sigma pred-off seen q v dv sv ep-next qt)
-                              qt2 (brandes-bfs-dir! ro rt dist sigma pred-off seen q v dv sv ep-next qt1)]
-                          (recur (inc qh) qt2 (inc sp) ep-next)))
-                      (do
+                  (loop [layer-start 0 qt 1 d 0 ep ep-base]
+                    (if (< layer-start qt)
+                      (let [max-s (loop [idx layer-start ms 0.0]
+                                    (if (< idx qt)
+                                      (let [sv (aget sigma (aget q idx))]
+                                        (recur (inc idx) (if (> sv ms) sv ms)))
+                                      ms))]
+                        (if (> max-s 1.0e150)
+                          (do
+                            (aset layer-scale d max-s)
+                            (loop [idx layer-start]
+                              (when (< idx qt)
+                                (let [u (aget q idx)]
+                                  (aset sigma u (/ (aget sigma u) max-s)))
+                                (recur (inc idx)))))
+                          (aset layer-scale d 1.0))
+                        (let [next-qt
+                              (loop [qh layer-start cur-qt qt]
+                                (if (< qh qt)
+                                  (let [v (aget q qh)
+                                        dv (aget dist v)
+                                        sv (aget sigma v)
+                                        ep-next (+ ep (inc (- qh layer-start)))
+                                        qt1 (brandes-bfs-dir! fo ft dist sigma pred-off seen q v dv sv ep-next cur-qt)
+                                        qt2 (brandes-bfs-dir! ro rt dist sigma pred-off seen q v dv sv ep-next qt1)]
+                                    (recur (inc qh) qt2))
+                                  cur-qt))]
+                          (recur qt next-qt (inc d) (+ ep (- qt layer-start)))))
+                      (let [sp qt]
                         ;; Prefix sum pred-off -> pred-cur
                         (loop [i 1]
                           (when (<= i nn)
@@ -1179,7 +1249,7 @@
                         ;; Pass 2: fill pred-data
                         (let [ep2 (loop [k 0 ep-f ep]
                                     (if (< k sp)
-                                      (let [v (aget stk k)
+                                      (let [v (aget q k)
                                             dv (aget dist v)
                                             ep-n (inc ep-f)]
                                         (brandes-fill-dir! fo ft dist pred-data pred-cur seen v dv ep-n)
@@ -1189,16 +1259,18 @@
                           ;; Back-propagation of dependencies
                           (loop [k (dec sp)]
                             (when (>= k 0)
-                              (let [w (aget stk k)
+                              (let [w (aget q k)
                                     sw (aget sigma w)
                                     dw (aget delta w)
-                                    coeff (/ (+ 1.0 dw) sw)
+                                    denom (* sw (aget layer-scale (aget dist w)))
                                     pe (aget pred-off (inc w))]
-                                (loop [pi (aget pred-off w)]
-                                  (when (< pi pe)
-                                    (let [v (aget pred-data pi)]
-                                      (aset delta v (+ (aget delta v) (* (aget sigma v) coeff))))
-                                    (recur (inc pi))))
+                                (when (> denom 0.0)
+                                  (let [coeff (/ (+ 1.0 dw) denom)]
+                                    (loop [pi (aget pred-off w)]
+                                      (when (< pi pe)
+                                        (let [v (aget pred-data pi)]
+                                          (aset delta v (+ (aget delta v) (* (aget sigma v) coeff))))
+                                        (recur (inc pi))))))
                                 (when (not= w s)
                                   (aset cb w (+ (aget cb w) dw))))
                               (recur (dec k))))
@@ -1244,7 +1316,11 @@
   [^long nn ^longs fo ^longs ft ^longs ro ^longs rt ^doubles cc ^long sample]
   (native [^long nn ^longs fo ^longs ft ^longs ro ^longs rt ^doubles cc ^long sample]
     (let [n-sources (if (and (pos? sample) (< sample nn)) sample nn)
-          stride (if (< n-sources nn) (quot nn n-sources) 1)
+          sampled? (< n-sources nn)
+          aux-len (if sampled? nn 1)
+          is-pivot (long-array aux-len)
+          acc-dist (long-array aux-len)
+          acc-reach (long-array aux-len)
           dist (long-array nn)
           q (long-array nn)]
       (loop [i 0]
@@ -1253,34 +1329,53 @@
           (recur (inc i))))
       (loop [si 0]
         (when (< si n-sources)
-          (let [s (rem (* si stride) nn)]
+          (let [s (if sampled? (quot (* si nn) n-sources) si)]
+            (when sampled?
+              (aset is-pivot s 1))
             (loop [i 0]
               (when (< i nn)
                 (aset dist i -1)
                 (recur (inc i))))
             (aset dist s 0)
             (aset q 0 s)
-            (loop [qh 0 qt 1]
-              (when (< qh qt)
-                (let [u (aget q qh)
-                      nd (inc (aget dist u))
-                      qt1 (closeness-bfs-dir! fo ft dist q u nd qt)
-                      qt2 (closeness-bfs-dir! ro rt dist q u nd qt1)]
-                  (recur (inc qh) qt2))))
-            (loop [i 0 sum-d 0 reach 0]
-              (if (< i nn)
-                (let [d (aget dist i)]
-                  (if (pos? d)
-                    (recur (inc i) (+ sum-d d) (inc reach))
-                    (recur (inc i) sum-d reach)))
-                (when (and (pos? reach) (pos? sum-d))
-                  (aset cc s (/ (double reach) (double sum-d)))))))
-          (recur (inc si)))))))
+            (let [qt-final (loop [qh 0 qt 1]
+                             (if (< qh qt)
+                               (let [u (aget q qh)
+                                     nd (inc (aget dist u))
+                                     qt1 (closeness-bfs-dir! fo ft dist q u nd qt)
+                                     qt2 (closeness-bfs-dir! ro rt dist q u nd qt1)]
+                                 (recur (inc qh) qt2))
+                               qt))
+                  reach (dec qt-final)
+                  sum-d (loop [k 1 sd 0]
+                          (if (< k qt-final)
+                            (let [u (aget q k)
+                                  du (aget dist u)]
+                              (when sampled?
+                                (aset acc-dist u (+ (aget acc-dist u) du))
+                                (aset acc-reach u (inc (aget acc-reach u))))
+                              (recur (inc k) (+ sd du)))
+                            sd))]
+              (when (and (> nn 1) (pos? reach) (pos? sum-d))
+                (aset cc s (* (/ (double reach) (double (dec nn)))
+                              (/ (double reach) (double sum-d)))))))
+          (recur (inc si))))
+      (when sampled?
+        (loop [i 0]
+          (when (< i nn)
+            (when (zero? (aget is-pivot i))
+              (let [r (aget acc-reach i)
+                    d (aget acc-dist i)]
+                (when (and (pos? r) (pos? d))
+                  (aset cc i (* (/ (double r) (double n-sources))
+                                (/ (double r) (double d)))))))
+            (recur (inc i))))))))
 
 (defn closeness
-  "Undirected closeness centrality: reachable / sum(dist) per node (0.0 for
-   isolated nodes). Pass `:sample k` to compute over k strided nodes. Returns
-   rows of {:node n :centrality c}."
+  "Undirected Wasserman-Faust closeness centrality:
+   (reach / (V - 1)) * (reach / sum(dist)) per node (0.0 for isolated nodes).
+   Pass `:sample k` (with 0 < k < V) for Eppstein-Wang pivot approximation
+   over k evenly distributed pivots. Returns rows of {:node n :centrality c}."
   [^Graph g & {:keys [sample] :or {sample 0}}]
   (let [nn (.n-nodes g)
         cc (double-array nn)]
@@ -1624,7 +1719,9 @@
   (let [{:keys [src dst weight] :or {src :src dst :dst weight :weight}} opts
         rows (if (vector? source) (rel/q db source) (rel/q db [[:from source]]))
         edges (map (fn [r]
-                     (let [e {:src (src r) :dst (dst r)}]
-                       (if-some [w (weight r)] (assoc e :weight w) e)))
+                     (let [e {:src (get r src) :dst (get r dst)}]
+                       (if (some? weight)
+                         (if-some [w (get r weight)] (assoc e :weight w) e)
+                         e)))
                    rows)]
     (graph edges)))
